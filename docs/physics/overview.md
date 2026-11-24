@@ -23,8 +23,8 @@ duplicate it.
 
 Energy deposits `(de, dx, theta, phi)` become ionization electrons (charge `Q`)
 and scintillation photons (light `L`). The charge–light split is anti-correlated
-and fixed by energy conservation. Three models are available
-(`modified_box`, `emb`, `passthrough`), selected in the YAML
+and fixed by energy conservation. The models are `modified_box`, `emb`,
+`birks` and `passthrough`, selected in the YAML
 `charge_recombination` block.
 
 → [recombination](recombination.md)
@@ -90,7 +90,7 @@ current per tick (electron/µs).
 
 | You want to understand… | Page |
 |---|---|
-| Q/L split, the three recombination models | [recombination](recombination.md) |
+| Q/L split, the recombination models | [recombination](recombination.md) |
 | drift geometry, attenuation, diffusion sigmas | [drift & diffusion](drift-diffusion.md) |
 | the `DKernel` table and `s`-interpolation | [response kernels](response-kernels.md) |
 | electronics shaping, noise, digitization | [electronics & noise](electronics-noise.md) |

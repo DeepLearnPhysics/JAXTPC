@@ -16,7 +16,7 @@ JAXTPC/
 │   ├── geometry.py            # YAML config parser → per-volume geometry computation
 │   ├── physics.py             # Shared physics pipeline (compute_volume_physics, compute_plane_physics)
 │   ├── drift.py               # JIT-compiled drift physics (distance, time, SCE corrections)
-│   ├── recombination.py       # Charge/light calculation (Modified Box + EMB models)
+│   ├── recombination.py       # Charge/light calculation (Modified Box, EMB, Birks models)
 │   ├── wires.py               # Wire geometry, deposit preparation, dense/bucketed accumulation
 │   ├── kernels.py             # Response kernel loading, Gaussian diffusion table, runtime interpolation
 │   ├── electronics.py         # RC⊗RC electronics shaping via sparse FFT
@@ -115,8 +115,8 @@ volumes:
 simulation:
   drift: {velocity: 1.6, longitudinal_diffusion: 7.2, transverse_diffusion: 12.0, electron_lifetime: 10.0}
   charge_recombination:
-    model: emb   # 'modified_box' or 'emb'
-    recomb_parameters: {alpha: 0.93, beta: 0.212, alpha_emb: 0.904, beta_90: 0.204, R_anisotropy: 1.25}
+    model: emb   # 'modified_box', 'emb' or 'birks'
+    recomb_parameters: {alpha: 0.93, beta: 0.212, alpha_emb: 0.904, beta_90: 0.204, R_anisotropy: 1.25, A_birks: 0.8, k_birks: 0.0486}
 readout:
   sampling_rate: 2.0         # MHz
   electrons_per_adc: 182
@@ -137,10 +137,12 @@ Multiple detector configs available: SBND, MicroBooNE, ICARUS, DUNE FD1, DUNE ND
 
 For each event, per volume, per plane:
 
-1. **Recombination** (`recombination.py`): Energy deposits → ionization electrons (Q) + scintillation photons (L). Two models via `compute_quanta()`:
+1. **Recombination** (`recombination.py`): Energy deposits → ionization electrons (Q) + scintillation photons (L). Three models via `compute_quanta()`:
    - *Modified Box* (ArgoNeuT): ξ = β/(ρ·E) · dE/dx — no angular dependence
    - *EMB* (ICARUS 2024): adds angular correction β_eff(φ) — tracks parallel to E-field recombine more
-   - Both share: R = ln(max(α + ξ, 1)) / ξ; Q = N_i × R; L = ΔE/W_ph − Q
+   - The two Box models share R = ln(max(α + ξ, 1)) / ξ (`xi_fn`)
+   - *Birks* (ICARUS 2004): R = A_B / (1 + k_B/(ρ·E) · dE/dx), given directly (`survival_fn`)
+   - All share: Q = N_i × R; L = ΔE/W_ph − Q
 
 2. **Drift** (`drift.py`): Compute base drift distance/time to the **anode** (SCE maps are anode-referenced, so the base drift must be too), then subtract each plane's distance-from-anode per plane in `compute_plane_physics`. Optional SCE corrections (E-field distortions + spatial displacement).
 

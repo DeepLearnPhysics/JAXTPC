@@ -78,7 +78,7 @@ simulation:
   drift: {velocity: 1.6, longitudinal_diffusion: 7.2, transverse_diffusion: 12.0, electron_lifetime: 10.0}
   charge_recombination:
     model: emb
-    recomb_parameters: {alpha: 0.93, beta: 0.212, alpha_emb: 0.904, beta_90: 0.204, R_anisotropy: 1.25}
+    recomb_parameters: {alpha: 0.93, beta: 0.212, alpha_emb: 0.904, beta_90: 0.204, R_anisotropy: 1.25, A_birks: 0.8, k_birks: 0.0486}
 readout: {sampling_rate: 2.0, electrons_per_adc: 182}
 electric_field: {field_strength: 500.0}
 medium: {type: LAr, temperature: 87.0}

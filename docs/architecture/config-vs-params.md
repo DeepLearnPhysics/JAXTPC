@@ -93,7 +93,7 @@ class SimParams(NamedTuple):
     velocity_cm_us
     lifetime_us
     diffusion_trans_cm2_us; diffusion_long_cm2_us
-    recomb_params        # ModifiedBoxParams or EMBParams
+    recomb_params        # ModifiedBoxParams, EMBParams or BirksParams
     response_models      # {(vol_idx, plane_type): eqx.Module} or None
     sce_models           # tuple of per-volume models, or None
 ```
@@ -101,7 +101,7 @@ class SimParams(NamedTuple):
 `create_sim_params(detector_config, recombination_model=..., response_models=...,
 sce_models=...)` builds this from the same YAML. It selects the recombination
 bundle by model name — `ModifiedBoxParams` for `'modified_box'`/`'passthrough'`,
-`EMBParams` for `'emb'` — and converts YAML units (e.g. diffusion cm²/s → cm²/µs,
+`EMBParams` for `'emb'`, `BirksParams` for `'birks'` — and converts YAML units (e.g. diffusion cm²/s → cm²/µs,
 lifetime ms → µs).
 
 Everything in `SimParams` can change between calls **without recompiling**: sweep
