@@ -20,6 +20,7 @@ from tools.config import (
     SimConfig,
     ModifiedBoxParams,
     EMBParams,
+    BirksParams,
     SCEOutputs,
     VolumeGeometry,
     VolumeIntermediates,
@@ -42,7 +43,7 @@ from tools.config import (
 from tools.geometry import generate_detector
 from tools.loader import StepFile, build_deposit_data, load_event
 from tools.simulation import DetectorSimulator
-from tools.recombination import RECOMB_MODELS, compute_quanta, XI_FN
+from tools.recombination import RECOMB_MODELS, compute_quanta, XI_FN, SURVIVAL_FN
 from tools.particle_generator import (
     generate_muon_segments, generate_muon_segments_trig,
     load_dedx_table_jax, mask_outside_volume,
@@ -60,11 +61,11 @@ from tools.noise import (
 __all__ = [
     # Core types
     'DepositData', 'VolumeDeposits', 'SimParams', 'SimConfig',
-    'ModifiedBoxParams', 'EMBParams',
+    'ModifiedBoxParams', 'EMBParams', 'BirksParams',
     'SCEOutputs', 'VolumeGeometry', 'VolumeIntermediates', 'PlaneIntermediates',
     'DiffusionConfig', 'TrackHitsConfig', 'DigitizationConfig', 'ResponseKernel',
     # Recombination
-    'RECOMB_MODELS', 'compute_quanta', 'XI_FN',
+    'RECOMB_MODELS', 'compute_quanta', 'XI_FN', 'SURVIVAL_FN',
     # Entry points
     'generate_detector', 'StepFile', 'build_deposit_data',
     'load_event', 'get_volume_deposits', 'DetectorSimulator',

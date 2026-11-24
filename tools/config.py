@@ -558,13 +558,23 @@ class EMBParams(NamedTuple):
     R: jnp.ndarray
 
 
+class BirksParams(NamedTuple):
+    """ICARUS 2004 Birks-law recombination parameters (Amoruso et al.)."""
+    density: jnp.ndarray
+    w_value: jnp.ndarray
+    excitation_ratio: jnp.ndarray
+    field_strength_Vcm: jnp.ndarray
+    A_birks: jnp.ndarray            # dimensionless
+    k_birks: jnp.ndarray            # (kV/cm)(g/cm²)/MeV
+
+
 class SimParams(NamedTuple):
     """All tunable simulation parameters — physics scalars and NN models."""
     velocity_cm_us: jnp.ndarray
     lifetime_us: jnp.ndarray
     diffusion_trans_cm2_us: jnp.ndarray   # Transverse diffusion coefficient
     diffusion_long_cm2_us: jnp.ndarray    # Longitudinal diffusion coefficient
-    recomb_params: Any              # ModifiedBoxParams or EMBParams
+    recomb_params: Any              # ModifiedBoxParams, EMBParams or BirksParams
     response_models: Any            # dict {(vol_idx, plane_type): eqx.Module} or None
     sce_models: Any                 # tuple of per-volume models, or None
 
@@ -659,7 +669,7 @@ def create_sim_params(detector_config, recombination_model='modified_box',
     detector_config : dict
         Raw parsed YAML from generate_detector().
     recombination_model : str
-        'modified_box' or 'emb'.
+        'modified_box', 'emb', 'birks' or 'passthrough'.
     response_models : dict or None
         {(vol_idx, plane_type): eqx.Module} for NN response, or None for DKernel.
     sce_models : tuple or None
@@ -709,6 +719,15 @@ def create_sim_params(detector_config, recombination_model='modified_box',
             alpha=_get_recomb_param('alpha_emb'),
             beta_90=_get_recomb_param('beta_90'),
             R=_get_recomb_param('R_anisotropy'),
+        )
+    elif recombination_model == 'birks':
+        recomb = BirksParams(
+            density=jnp.array(density),
+            w_value=jnp.array(w_value),
+            excitation_ratio=jnp.array(excitation_ratio),
+            field_strength_Vcm=jnp.array(field_strength),
+            A_birks=_get_recomb_param('A_birks'),
+            k_birks=_get_recomb_param('k_birks'),
         )
     else:
         raise ValueError(f"Unknown recombination model: {recombination_model}")

@@ -397,7 +397,7 @@ class DetectorSimulator:
 
     def _setup_shared_factories(self, sce_per_volume):
         """Build SCE, response, and recombination factories (shared across volumes)."""
-        from tools.recombination import compute_quanta, XI_FN
+        from tools.recombination import compute_quanta, XI_FN, SURVIVAL_FN
 
         cfg = self._sim_config
         _nominal_field = float(self._default_sim_params.recomb_params.field_strength_Vcm)
@@ -519,6 +519,11 @@ class DetectorSimulator:
             # exactly linear in this Q. (See Q-degeneracy: reconstruct Q, not dE.)
             def _recomb_fn(de, dx, phi_drift, e_field_Vcm, params):
                 return jnp.maximum(de, 0.0), jnp.zeros_like(de)
+        elif self.recomb_model in SURVIVAL_FN:
+            _survival_fn = SURVIVAL_FN[self.recomb_model]
+            def _recomb_fn(de, dx, phi_drift, e_field_Vcm, params):
+                return compute_quanta(de, dx, phi_drift, e_field_Vcm, params,
+                                      survival_fn=_survival_fn)
         else:
             _xi_fn = XI_FN[self.recomb_model]
             def _recomb_fn(de, dx, phi_drift, e_field_Vcm, params):

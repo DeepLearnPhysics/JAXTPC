@@ -193,7 +193,7 @@ def build_wire_value_table(diffusion, num_s=32):
 def build_charge_model(detector_config):
     """Charge model: de -> surviving ionization electrons (matches the sim).
 
-    Replicates tools/recombination (Modified Box / EMB) so the estimate's
+    Replicates tools/recombination (Modified Box / EMB / Birks) so the estimate's
     per-deposit intensity tracks the real charge that drives how far down the
     kernel tail clears the absolute inter_thresh. detector_config is the parsed
     YAML dict. NOTE: step dx is in mm (like positions); converted to cm here.
@@ -211,6 +211,8 @@ def build_charge_model(detector_config):
         'beta90': float(rec.get('beta_90', 0.204)),
         'beta': float(rec.get('beta', 0.212)),
         'R_aniso': float(rec.get('R_anisotropy', 1.25)),
+        'A_birks': float(rec.get('A_birks', 0.8)),
+        'k_birks': float(rec.get('k_birks', 0.0486)),
         'density': float(med.get('density', 1.396)),
         'w_ion_mev': float(med.get('ionization_energy', 23.6)) * 1e-6,
         'field_kVcm': float(detector_config.get('electric_field', {})
@@ -224,7 +226,8 @@ def _deposit_intensity(de, dx_mm, drift_time_us, phi_drift, cm):
     """Per-deposit intensity = surviving electrons x drift attenuation.
 
     Mirrors tools/recombination.compute_quanta (validated: Q p50 1634 vs the
-    sim's 1633). dx is mm -> cm; EMB adds the angular beta_eff(phi_drift).
+    sim's 1633). dx is mm -> cm; EMB adds the angular beta_eff(phi_drift);
+    Birks replaces R by A_B / (1 + k_B dE/dx / (rho E)).
     """
     dx_cm = dx_mm / 10.0
     de_dx = np.where(dx_cm > 0, de / np.maximum(dx_cm, 1e-10), 0.0)
@@ -238,6 +241,9 @@ def _deposit_intensity(de, dx_mm, drift_time_us, phi_drift, cm):
     R = np.where(xi > 1e-10,
                  np.log(np.maximum(cm['alpha'] + xi, 1.0)) / np.maximum(xi, 1e-10),
                  0.0)
+    if cm['model'] == 'birks':
+        R = cm['A_birks'] / (1.0 + cm['k_birks'] * de_dx
+                             / (max(cm['field_kVcm'], 1e-10) * cm['density']))
     Q = (np.maximum(de, 0.0) / cm['w_ion_mev']) * R
     atten = np.exp(-np.maximum(drift_time_us, 0.0) / cm['lifetime_us'])
     return Q * atten

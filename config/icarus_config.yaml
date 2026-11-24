@@ -90,6 +90,8 @@ simulation:
       alpha_emb: 0.904
       beta_90: 0.204
       R_anisotropy: 1.25
+      A_birks: 0.8
+      k_birks: 0.0486
 
 medium:
   type: liquid_argon
