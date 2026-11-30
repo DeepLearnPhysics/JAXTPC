@@ -436,11 +436,18 @@ def save_event_hits3(f, event_key, hits_data, deposits, source_event_idx, thresh
             g.attrs['n_entries'] = len(enc['charge'])
 
 
-def save_event_presupera(f, event_key, deposits, group2_to_group1, source_event_idx,
-                         cfg, event_id=None, attrs=None):
-    """What pysupera needs besides hits (format 3), per volume: group_to_track and
-    group2_to_group1 (row g-1 is group g), or deposit_to_group if the simulation
-    defined its own groups."""
+def save_event_step_deposit(f, event_key, deposits, in_window, source_event_idx,
+                            cfg, event_id=None, attrs=None):
+    """What the simulation adds to the step file (format 3), per volume, rows in
+    step-file order of the steps inside that volume:
+
+    step_index  step-file row of each deposit, stored as differences (cumsum)
+    charge      electrons after recombination, before drift (float32)
+    photons     scintillation photons (float32)
+    group_runs  group k (1-based, the ids in hits) is run k-1 of consecutive rows
+    in_window   bit p set when the charge reaches plane p in the readout window
+    """
+    from production.stepfile import group_runs
     evt = f.create_group(event_key)
     _write_entry_attrs(evt, source_event_idx, event_id, attrs)
     evt.attrs['n_volumes'] = len(deposits.volumes)
@@ -448,21 +455,19 @@ def save_event_presupera(f, event_key, deposits, group2_to_group1, source_event_
         n = int(vol.n_actual)
         vg = evt.create_group(f'volume_{v}')
         vg.attrs['n_steps'] = n
-        def put(name, x):
-            d = _put(vg, name, x)
-            d.attrs['id_base'] = 1
-        put('group_to_track', np.asarray(deposits.group_to_track[v])[1:].astype(np.int32))
-        if group2_to_group1 is not None:
-            put('group2_to_group1', group2_to_group1[v])
-        else:
-            put('deposit_to_group', np.asarray(vol.group_ids[:n]).astype(np.int32))
+        rows = np.asarray(deposits.original_indices[v][:n], dtype=np.int64)
+        _put(vg, 'step_index', np.diff(rows, prepend=0).astype(np.uint32))
+        _put(vg, 'charge', np.asarray(vol.charge[:n], dtype=np.float32))
+        _put(vg, 'photons', np.asarray(vol.photons[:n], dtype=np.float32))
+        _put(vg, 'group_runs', group_runs(np.asarray(vol.group_ids[:n])))
+        _put(vg, 'in_window', np.asarray(in_window[v][:n], dtype=np.uint8))
 
 
 def write_config3(f, role, cfg, params, recomb_model, dataset_name, sources, n_events,
                   thresholds, group_attrs, detector_yaml, digitization_config=None,
                   provenance=None, pixel_units=None):
-    """Config group of a format 3 sensor, hits or presupera file: the same settings in
-    each, including what is needed to recompute charge and photons from step."""
+    """Config group of a format 3 sensor, hits or step_deposit file: the same settings
+    in each, including what is needed to recompute charge and photons from step."""
     write_config_sensor(f, cfg, params, recomb_model, dataset_name, 0, sources, n_events,
                         0, thresholds['sensor'], digitization_config=digitization_config,
                         provenance=provenance)

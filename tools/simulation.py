@@ -69,6 +69,15 @@ def vmap_over(fn, xs):
 # DETECTOR SIMULATOR CLASS
 # =============================================================================
 
+def _window_bits(ticks_us, readout_window_us):
+    """uint8 per deposit: bit p set when plane p's readout tick is in the window."""
+    bits = jnp.zeros(ticks_us[0].shape, dtype=jnp.uint8)
+    for p, t in enumerate(ticks_us):
+        inside = (t >= 0.0) & (t < readout_window_us)
+        bits = bits | (inside.astype(jnp.uint8) << p)
+    return bits
+
+
 class DetectorSimulator:
     """
     LArTPC detector simulation with fixed-size padding.
@@ -550,8 +559,10 @@ class DetectorSimulator:
                     pixel_response_fn)
                 stacked_hits = tuple(h[None] for h in hits)
                 stacked_signal = tuple(s[None] for s in signal)
+                in_window = _window_bits([pixel_int.tick_us], readout_window_us)
 
-                return stacked_signal, stacked_hits, vol_qs, vol_int.charges, vol_int.photons
+                return (stacked_signal, stacked_hits, vol_qs, vol_int.charges,
+                        vol_int.photons, in_window)
 
         else:
             # Wire readout
@@ -568,12 +579,14 @@ class DetectorSimulator:
 
                 plane_signals = []
                 plane_intermediates = []
+                plane_ticks = []
                 for plane_idx in range(n_planes):
                     plane_type = _PLANE_LABELS[plane_idx]
                     plane_int = compute_plane_physics(
                         vol_int, sim_params, vol_geom, plane_idx,
                         cfg.pre_window_us, readout_window_us)
 
+                    plane_ticks.append(plane_int.tick_us)
                     if include_track_hits:
                         plane_intermediates.append(plane_int)
 
@@ -633,8 +646,10 @@ class DetectorSimulator:
                 else:
                     vol_qs = jnp.zeros(total_pad, dtype=jnp.float32)
                     stacked_hits = ()
+                in_window = _window_bits(plane_ticks, readout_window_us)
 
-                return stacked_signal, stacked_hits, vol_qs, vol_int.charges, vol_int.photons
+                return (stacked_signal, stacked_hits, vol_qs, vol_int.charges,
+                        vol_int.photons, in_window)
 
         # ── Production JIT ──
         @jax.jit
@@ -735,7 +750,7 @@ class DetectorSimulator:
         # Stack and run
         stacked_deps = jax.tree.map(lambda *xs: jnp.stack(xs), *deposits.volumes)
         raw_out = self._calculator_jit(sim_params, stacked_deps, noise_key)
-        stacked_signal, stacked_hits, all_qs, all_charges, all_photons = raw_out
+        stacked_signal, stacked_hits, all_qs, all_charges, all_photons, all_in_window = raw_out
 
         # Unstack signals
         response_signals = {}
@@ -808,6 +823,9 @@ class DetectorSimulator:
                     track_hits[(v, p)] = tuple(
                         stacked_hits[i][v, p] for i in range(len(stacked_hits)))
             track_hits['group_to_track'] = deposits.group_to_track
+            # per deposit, bit p set when its charge reaches plane p inside the
+            # readout window (the window cut of compute_plane/pixel_physics)
+            track_hits['in_window'] = all_in_window
 
             # Check for max_keys overflow
             if cfg.track_hits is not None:
@@ -894,6 +912,7 @@ class DetectorSimulator:
     def finalize_track_hits(self, track_hits):
         """Derive track labels from raw group merge state."""
         group_to_track_per_vol = track_hits.pop('group_to_track')
+        track_hits.pop('in_window', None)
         result = {}
         for (vol_idx, plane_idx), raw in track_hits.items():
             g2t = group_to_track_per_vol[vol_idx]

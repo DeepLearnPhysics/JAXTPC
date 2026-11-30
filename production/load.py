@@ -590,20 +590,31 @@ def deposit_charge_per_plane(corr, plane_label):
 
 
 # =============================================================================
-# Format 3 (step / hits / presupera / label; see production/stepfile.py)
+# Format 3 (step / step_deposit / hits / label; see production/stepfile.py)
 # =============================================================================
 
-def load_step3(step_path, event_idx, volume_ranges_cm=None):
-    """Steps of one event. With volume_ranges_cm also 'volume' and 'group2'."""
+def load_step3(step_path, event_idx):
+    """Steps of one event (positions_mm float32, t, de, dx, theta, phi, p, track_id)."""
     from production import stepfile
     with h5py.File(step_path, 'r') as f:
-        s = stepfile.read_step(f, event_idx)
-    if volume_ranges_cm is not None:
-        s['volume'] = stepfile.volume_of(s['positions_mm'].astype(np.float32),
-                                         volume_ranges_cm)
-        s['group2'], _ = stepfile.refine_groups(s['group1'], s['volume'],
-                                                len(volume_ranges_cm))
-    return s
+        return stepfile.read_step(f, event_idx)
+
+
+def load_step_deposit(path, entry):
+    """step_deposit of one entry: {volume: {step_index, charge, photons, group,
+    in_window}}, rows in step-file order; group is 1-based as in hits."""
+    out = {}
+    with h5py.File(path, 'r') as f:
+        e = f[entry]
+        for vk in e:
+            g = e[vk]
+            runs = g['group_runs'][()].astype(np.int64)
+            out[int(vk.split('_')[1])] = {
+                'step_index': np.cumsum(g['step_index'][()].astype(np.int64)),
+                'charge': g['charge'][()], 'photons': g['photons'][()],
+                'group': np.repeat(np.arange(1, len(runs) + 1, dtype=np.int32), runs),
+                'in_window': g['in_window'][()]}
+    return out
 
 
 def load_hits3(hits_path, entry):

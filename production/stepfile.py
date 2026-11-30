@@ -2,15 +2,13 @@
 edep-sim step files (format 3) as simulation input.
 
 A step file has one group per event (``entry_NNNNNN``) with flat arrays, rows
-track by track: positions, t, de, dx, theta, phi, p, track_id and
-``group_run_lengths`` (group 1: runs of consecutive rows, 1-based ids over the
-whole event).  Positions are cells of a fixed grid: ``(cumsum(k) + cell_offset) *
-scale_factor``; every reader must use these decoded values, also to assign steps
-to volumes.
+track by track: positions (float32 mm), t, de, dx, theta, phi, p, track_id.
 
-The simulation refines group 1 into group 2: a new group at every change of
-group 1 or volume in row order, numbered 1, 2, ... in each volume.  hits use group
-2; presupera stores group2_to_group1, so step -> group 2 can be rebuilt.
+The simulation defines the groups: per volume, up to group_size consecutive steps
+of one track, a new group where two steps are more than gap_threshold_mm apart
+(tools.loader.compute_group_ids), numbered 1, 2, ... in each volume. They are
+written to the step_deposit file as run lengths, with the step-file row of each
+deposit, so no reader re-implements the rule.
 """
 
 import h5py
@@ -26,18 +24,11 @@ def is_step_file(path):
         return 'schema' in f and f['schema'].attrs.get('role') in ('step', b'step')
 
 
-def decode_cells(ds):
-    k = np.cumsum(ds[()].astype(np.int64), axis=0)
-    return (k + float(ds.attrs['cell_offset'])) * float(ds.attrs['scale_factor'])
-
-
 def read_step(f, index):
-    """Columns of one event; positions in mm (float64), group1 per row."""
+    """Columns of one event; positions in mm (float32)."""
     g = f[entry_key(index)]
     out = {k: g[k][()] for k in ('t', 'de', 'dx', 'theta', 'phi', 'p', 'track_id')}
-    out['positions_mm'] = decode_cells(g['positions'])
-    runs = g['group_run_lengths'][()].astype(np.int64)
-    out['group1'] = np.repeat(np.arange(1, len(runs) + 1, dtype=np.int32), runs)
+    out['positions_mm'] = g['positions'][()].astype(np.float32)
     return out
 
 
@@ -53,19 +44,19 @@ def volume_of(positions_mm, ranges_cm):
     return out
 
 
-def refine_groups(group1, volume, n_volumes):
-    """Group 2 per row (0 outside all volumes) and, per volume, group2 -> group1
-    (row g-1 is group g)."""
-    n = len(group1)
-    start = np.ones(n, dtype=bool)
-    start[1:] = (group1[1:] != group1[:-1]) | (volume[1:] != volume[:-1])
-    group2 = np.zeros(n, dtype=np.int32)
-    maps = []
-    for v in range(n_volumes):
-        m = volume == v
-        group2[m] = np.cumsum(start[m])
-        maps.append(group1[m & start].astype(np.int32))
-    return group2, maps
+def group_runs(group_ids):
+    """Run lengths of 1-based group ids that are consecutive along the rows
+    (group k is run k-1); raises if they are not."""
+    g = np.asarray(group_ids)
+    if len(g) == 0:
+        return np.zeros(0, dtype=np.uint16)
+    d = np.diff(g)
+    if g[0] != 1 or not np.all((d == 0) | (d == 1)):
+        raise RuntimeError('group ids are not consecutive runs along the step rows')
+    runs = np.diff(np.r_[np.flatnonzero(np.r_[True, d != 0]), len(g)])
+    if runs.max() > np.iinfo(np.uint16).max:
+        raise RuntimeError('group longer than 65535 steps')
+    return runs.astype(np.uint16)
 
 
 class StepFileExtractor:
@@ -83,23 +74,12 @@ class StepFileExtractor:
     def __exit__(self, *exc):
         self.close()
 
-    def load(self, index, sim_config, regroup=None):
-        """DepositData of one event and the per-volume group2 -> group1 maps.
-
-        regroup: (group_size, gap_threshold_mm) to define groups per volume here
-        instead of refining the step file's; the maps are then None.
-        """
+    def load(self, index, sim_config, group_size, gap_threshold_mm):
+        """DepositData of one event (steps outside every volume are dropped)."""
         from tools.loader import build_deposit_data
         s = read_step(self.file, index)
-        pos = s['positions_mm'].astype(np.float32)
-        kw = dict(theta=s['theta'], phi=s['phi'], track_ids=s['track_id'],
-                  t0_us=s['t'] / np.float32(1000.0))
-        maps = None
-        if regroup is None:
-            ranges = [v.ranges_cm for v in sim_config.volumes]
-            vol = volume_of(pos, ranges)
-            group2, maps = refine_groups(s['group1'], vol, len(ranges))
-            kw['group_ids'] = group2
-        else:
-            kw.update(group_size=regroup[0], gap_threshold_mm=regroup[1])
-        return build_deposit_data(pos, s['de'], s['dx'], sim_config, **kw), maps
+        return build_deposit_data(
+            s['positions_mm'], s['de'], s['dx'], sim_config,
+            theta=s['theta'], phi=s['phi'], track_ids=s['track_id'],
+            t0_us=s['t'] / np.float32(1000.0),
+            group_size=group_size, gap_threshold_mm=gap_threshold_mm)

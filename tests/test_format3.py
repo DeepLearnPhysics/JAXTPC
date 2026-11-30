@@ -1,4 +1,4 @@
-"""Format 3: step file reading, group refinement, hits encoding, presupera."""
+"""Format 3: step file reading, groups, hits encoding, step_deposit."""
 from types import SimpleNamespace
 
 import h5py
@@ -6,50 +6,58 @@ import numpy as np
 import pytest
 
 from production import stepfile
-from production.load import load_hits3, load_step3
-from production.save import encode_hits, save_event_hits3, save_event_presupera
+from production.load import load_hits3, load_step3, load_step_deposit
+from production.save import encode_hits, save_event_hits3, save_event_step_deposit
+from tools.loader import compute_group_ids
 
 RANGES = (((-20., 0.), (-20., 20.), (-20., 20.)), ((0., 20.), (-20., 20.), (-20., 20.)))
 
 
-def write_step(path, pos, track, runs):
-    k = np.floor(pos / 0.01).astype(np.int64)
+def write_step(path, pos, track):
     with h5py.File(path, 'w') as f:
-        f.create_group('schema').attrs.update(dict(role='step', group_size=5, group_gap_mm=3.0))
+        f.create_group('schema').attrs.update(dict(role='step'))
         g = f.create_group('entry_000000')
-        d = g.create_dataset('positions', data=np.diff(k, axis=0, prepend=np.zeros((1, 3), int)).astype('i4'))
-        d.attrs.update(dict(scale_factor=0.01, cell_offset=0.5))
+        g['positions'] = np.asarray(pos, 'f4')
         for c, t in (('t', 'f4'), ('de', 'f4'), ('dx', 'f2'), ('theta', 'f2'), ('phi', 'f2'), ('p', 'f4')):
             g[c] = np.full(len(pos), 0.25, t)
         g['track_id'] = np.asarray(track, 'i4')
-        g['group_run_lengths'] = np.asarray(runs, 'u2')
 
 
-def test_step_roundtrip_and_groups(tmp_path):
-    # one track: 3 steps at x < 0, 1 at x > 0, back to x < 0 (one group 1 of 5), then a second track
+def test_step_roundtrip_and_volumes(tmp_path):
+    # one track: 3 steps at x < 0, 1 at x > 0, back to x < 0, then a second track
     x = np.array([-0.9, -0.6, -0.3, 0.2, -0.1, 5.0, 5.3])
     pos = np.stack([x, x * 0 + 1., x * 0 + 2.], 1)
     p = str(tmp_path / 's.h5')
-    write_step(p, pos, [0] * 5 + [3] * 2, [5, 2])
+    write_step(p, pos, [0] * 5 + [3] * 2)
     assert stepfile.is_step_file(p)
-    s = load_step3(p, 0, RANGES)
-    assert np.abs(s['positions_mm'] - pos).max() <= 0.005 + 1e-9
-    assert s['group1'].tolist() == [1] * 5 + [2] * 2
-    assert s['volume'].tolist() == [0, 0, 0, 1, 0, 1, 1]
-    # the pieces before and after the excursion are different groups
-    assert s['group2'].tolist() == [1, 1, 1, 1, 2, 2, 2]
-    _, maps = stepfile.refine_groups(s['group1'], s['volume'], 2)
-    assert [m.tolist() for m in maps] == [[1, 1], [1, 2]]
+    s = load_step3(p, 0)
+    assert s['positions_mm'].dtype == np.float32
+    assert np.array_equal(s['positions_mm'], pos.astype(np.float32))
+    assert stepfile.volume_of(s['positions_mm'], RANGES).tolist() == [0, 0, 0, 1, 0, 1, 1]
 
 
 @pytest.mark.parametrize('side', [-1, 1])
-def test_boundary_side_is_kept(tmp_path, side):
-    x = side * np.array([1e-7, 1e-4, 0.004999, 0.005, 0.00999, 0.01])
+def test_boundary_side(side):
+    x = side * np.array([1e-7, 1e-4, 0.004999, 0.005, 0.00999, 0.01], np.float32)
     if side > 0:
-        x = np.r_[0.0, x]
-    p = str(tmp_path / 's.h5')
-    write_step(p, np.stack([x, x * 0, x * 0], 1), [0] * len(x), [len(x)])
-    assert (load_step3(p, 0, RANGES)['volume'] == (0 if side < 0 else 1)).all()
+        x = np.r_[np.float32(0.0), x]
+    assert (stepfile.volume_of(np.stack([x, x * 0, x * 0], 1), RANGES)
+            == (0 if side < 0 else 1)).all()
+
+
+def test_groups_are_runs_per_volume():
+    # a track that leaves the volume and comes back: in the volume's own rows
+    # the groups are consecutive runs, numbered along the rows
+    rng = np.random.default_rng(1)
+    tid = np.sort(rng.integers(0, 30, 400)).astype(np.int32)
+    pos = np.cumsum(rng.normal(0, 1.5, (400, 3)), 0)
+    gid, g2t, n = compute_group_ids(pos, tid, np.ones(400, bool), 5, 3.0)
+    runs = stepfile.group_runs(gid)
+    assert runs.sum() == 400 and len(runs) == n - 1 and runs.max() <= 5
+    assert np.array_equal(np.repeat(np.arange(1, n), runs), gid)
+    assert np.array_equal(g2t[1:], tid[np.r_[0, np.cumsum(runs)[:-1]]])
+    with pytest.raises(RuntimeError):
+        stepfile.group_runs(np.array([1, 2, 1]))
 
 
 def deposits(n_groups):
@@ -90,12 +98,19 @@ def test_hits_empty_and_threshold():
         encode_hits(e, {'wire': e, 'time': e}, e.astype(np.float32), 0.0)
 
 
-def test_presupera(tmp_path):
-    p = str(tmp_path / 'p.h5')
+def test_step_deposit(tmp_path):
+    vol = SimpleNamespace(n_actual=4, group_ids=np.array([1, 1, 2, 3, 0, 0]),
+                          charge=np.array([1.5, 2, 3, 4, 0, 0], 'f4'),
+                          photons=np.array([5, 6, 7, 1e6, 0, 0], 'f4'))
+    dep = SimpleNamespace(volumes=(vol,), original_indices=(np.array([2, 3, 7, 9]),))
+    win = [np.array([7, 3, 0, 1, 0, 0], 'u1')]
+    p = str(tmp_path / 'd.h5')
     with h5py.File(p, 'w') as f:
-        save_event_presupera(f, 'entry_000000', deposits(3), [np.array([1, 1, 2], 'i4')], 0, None)
-        save_event_presupera(f, 'entry_000001', deposits(3), None, 0, None)
-        g = f['entry_000000/volume_0']
-        assert g['group_to_track'][()].tolist() == [10, 11, 12]
-        assert g['group2_to_group1'][()].tolist() == [1, 1, 2] and 'deposit_to_group' not in g
-        assert f['entry_000001/volume_0/deposit_to_group'][()].tolist() == [1, 1, 2, 3]
+        save_event_step_deposit(f, 'entry_000000', dep, win, 0, None, event_id=1009,
+                                attrs={'job_id': 1, 'job_event': 9})
+        assert f['entry_000000'].attrs['event_id'] == 1009
+    d = load_step_deposit(p, 'entry_000000')[0]
+    assert d['step_index'].tolist() == [2, 3, 7, 9]
+    assert d['group'].tolist() == [1, 1, 2, 3]
+    assert d['charge'].tolist() == [1.5, 2, 3, 4] and d['photons'][3] == 1e6
+    assert d['in_window'].tolist() == [7, 3, 0, 1]

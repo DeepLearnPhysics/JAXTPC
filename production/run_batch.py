@@ -63,7 +63,7 @@ from production.save import (
 )
 from production.entries import entry_key
 from production.save import (
-    encode_hits, save_event_hits3, save_event_presupera, write_config3,
+    encode_hits, save_event_hits3, save_event_step_deposit, write_config3,
 )
 from production.stepfile import StepFileExtractor, is_step_file
 
@@ -175,12 +175,11 @@ def open_extractor(path):
     return StepFileExtractor(path) if is_step_file(path) else ParticleStepExtractor(path)
 
 
-def load_any(extractor, event_idx, sim_config, group_size, gap_threshold, regroup):
-    """(DepositData, group2_to_group1) of an event; the maps only for step files."""
+def load_any(extractor, event_idx, sim_config, group_size, gap_threshold):
+    """DepositData of an event from a step file or an older edep-sim file."""
     if isinstance(extractor, StepFileExtractor):
-        return extractor.load(event_idx, sim_config,
-                              (group_size, gap_threshold) if regroup else None)
-    return load_deposit(extractor, event_idx, sim_config, group_size, gap_threshold), None
+        return extractor.load(event_idx, sim_config, group_size, gap_threshold)
+    return load_deposit(extractor, event_idx, sim_config, group_size, gap_threshold)
 
 
 def get_num_events(data_path):
@@ -321,9 +320,6 @@ def main():
     parser.add_argument('--group-size', type=int, default=5)
     parser.add_argument('--gap-threshold', type=float, default=5.0,
                         help='Gap threshold in mm for group splitting')
-    parser.add_argument('--regroup', action='store_true',
-                        help='Step file input: define groups here (--group-size, '
-                             '--gap-threshold) instead of taking the file\'s')
     parser.add_argument('--hits-threshold', type=float, default=1.0,
                         help='Charge threshold for per-particle hits at CSR encode '
                              '(YAML key: corr_threshold). Units: ENC for wire (signed, '
@@ -433,7 +429,7 @@ def main():
               f'(range={args.file_range}). Total available: {len(source_files_all)}.')
         return
 
-    # Step file input (format 3): outputs are sensor, hits and presupera, no step
+    # Step file input (format 3): outputs are sensor, hits and step_deposit
     kinds = {is_step_file(p) for p in source_files}
     if len(kinds) > 1:
         raise SystemExit('ERROR: step files and edep-sim files cannot be mixed')
@@ -442,16 +438,6 @@ def main():
         raise SystemExit('ERROR: step file input needs track hits and --merge-output')
     if step_input and not args.hits_threshold > 0:
         raise SystemExit('ERROR: step file input needs --hits-threshold > 0: it sets the charge unit')
-    if step_input and not args.regroup:
-        # the group definition is the file's; it also sizes the per-group boxes
-        defs = set()
-        for p in source_files:
-            with h5py.File(p, 'r') as f:
-                a = f['schema'].attrs
-                defs.add((int(a['group_size']), float(a['group_gap_mm'])))
-        if len(defs) > 1:
-            raise SystemExit(f'ERROR: step files with different groups: {sorted(defs)}')
-        args.group_size, args.gap_threshold = defs.pop()
 
     # Detect readout type early for pixel-specific defaults
     detector_config = generate_detector(args.config)
@@ -464,7 +450,7 @@ def main():
 
     # Top-level output dirs (per-source subfolders by run_id added inside loop)
     base_sensor_dir = os.path.join(args.outdir, 'sensor')
-    second_role = 'presupera' if step_input else 'step'
+    second_role = 'step_deposit' if step_input else 'step'
     base_step_dir = os.path.join(args.outdir, second_role)
     base_hits_dir = os.path.join(args.outdir, 'hits') if include_track_hits else None
     logs_dir = os.path.join(args.outdir, 'logs')
@@ -602,9 +588,9 @@ def main():
     print("  Real-data warmup...", end='', flush=True)
     t0 = time.time()
     try:
-        warmup_dep, _ = load_any(
+        warmup_dep = load_any(
             open_extractor(source_files[0]), 0, cfg,
-            args.group_size, args.gap_threshold, args.regroup)
+            args.group_size, args.gap_threshold)
         warmup_r, _, warmup_dep = simulator.process_event(warmup_dep, key=jax.random.PRNGKey(0))
         for a in warmup_r.values():
             if isinstance(a, dict):
@@ -674,7 +660,7 @@ def main():
         # to_sparse runs here (off the main thread), pulling the dense device
         # result to host and thresholding it.
         (event_key, response_payload, track_hits_raw, deposits,
-         source_idx, ev_id, entry_attrs, g2g1) = item
+         source_idx, ev_id, entry_attrs) = item
         if _PROFILE_SAVE:
             _tid = threading.get_ident() & 0xFFFF
             _t_enter = time.time()
@@ -739,8 +725,9 @@ def main():
             if _PROFILE_SAVE:
                 _lw_step = time.time() - _t0; _t0 = time.time()
             if step_input:
-                save_event_presupera(f_step, event_key, deposits, g2g1, source_idx,
-                                     cfg, event_id=ev_id, attrs=entry_attrs)
+                save_event_step_deposit(f_step, event_key, deposits,
+                                        track_hits_raw['in_window'], source_idx, cfg,
+                                        event_id=ev_id, attrs=entry_attrs)
             else:
                 save_event_step(f_step, event_key, deposits, source_idx, cfg=cfg,
                                 event_id=ev_id, attrs=entry_attrs)
@@ -870,11 +857,10 @@ def main():
                     thr = dict(sensor=threshold_adc, hits=args.hits_threshold,
                                inter=args.inter_thresh, sce=args.sce)
                     grp = dict(group_size=args.group_size,
-                               gap_threshold_mm=args.gap_threshold,
-                               groups_from='simulation' if args.regroup else 'step file')
+                               gap_threshold_mm=args.gap_threshold)
                     with open(args.config) as fy:
                         det_yaml = fy.read()
-                    for fo, role in ((fs, 'sensor'), (fe, 'presupera'), (fh, 'hits')):
+                    for fo, role in ((fs, 'sensor'), (fe, 'step_deposit'), (fh, 'hits')):
                         write_config3(fo, role, cfg, params, simulator.recomb_model,
                                       dataset_name, sources, n_events, thr, grp, det_yaml,
                                       digitization_config=dig_config, provenance=provenance,
@@ -964,7 +950,7 @@ def main():
                     t0 = time.time()
                     d = load_any(
                         ex, r_idx, cfg,
-                        args.group_size, args.gap_threshold, args.regroup)
+                        args.group_size, args.gap_threshold)
                     read_q.put((r_idx, d, time.time() - t0))
                 except Exception as exc:
                     read_q.put((r_idx, exc, 0.0))
@@ -994,16 +980,18 @@ def main():
                     break
                 continue
             idx, deposits_or_exc, t_load_work = item
-            key, subkey = jax.random.split(key)
             local_idx = idx - event_start
             event_key = entry_key(entry_base + local_idx)
             event_id, entry_attrs = _identity(src, idx, source_index)
+            # the event's noise depends only on (--seed, event id), not on the
+            # order the events are read or on how they are grouped into jobs
+            subkey = jax.random.fold_in(key, event_id)
 
             n_deposits = -1
             try:
                 if isinstance(deposits_or_exc, Exception):
                     raise deposits_or_exc
-                deposits, g2g1 = deposits_or_exc
+                deposits = deposits_or_exc
                 n_deposits = sum(v.n_actual for v in deposits.volumes)
 
                 if use_tiered:
@@ -1032,7 +1020,7 @@ def main():
                 # Hand off the raw device result; the workers do
                 # to_sparse (the dense host pull) off the main thread.
                 item = (event_key, response_signals, track_hits,
-                        deposits, idx, event_id, entry_attrs, g2g1)
+                        deposits, idx, event_id, entry_attrs)
 
                 t_save = time.time()
                 if num_workers > 0:
