@@ -23,8 +23,12 @@ Data layout
 -----------
 E-field maps : (Nx, Ny, Nz, 3) float32, channels [Ex, Ey, Ez] in V/cm
 Drift corrections : (Nx, Ny, Nz, 3) float32, channels [Δt (μs), Δy (cm), Δz (cm)]
-  — NOTE channel 0 is a drift-TIME correction in μs (not a distance); the SCE
-  consumer reads it as t_drift (see SCEOutputs.drift_time_corr_us, simulation.py).
+  — NOTE channel 0 is a drift-TIME correction in μs (not a distance): the actual
+  drift time minus the nominal x / v_map, at the drift velocity v_map (nominal
+  field) the map was computed with. The simulator rescales it to its runtime
+  velocity v (``drift_time_correction``), so the drift time is
+  (x + v_map Δt) / v: the runtime velocity acts as a global mobility scale.
+  Save v_map with the map ('drift_velocity_cm_us', tools.utils.save_sce_data).
 Grid metadata : origin_cm (3,), spacing_cm (3,)
 
 Each map covers a single volume (e.g., volume 0: x ∈ [-L, 0], volume 1: x ∈ [0, +L]).
@@ -208,6 +212,30 @@ def generate_toy_efield_map(
 # Path integration: E-field → drift corrections (single side)
 # =========================================================================
 
+def drift_time_correction(delta_t_map_us, map_velocity_cm_us, velocity_cm_us):
+    """Drift-time correction (μs) at the runtime ``velocity_cm_us`` from a map's Δt computed at
+    ``map_velocity_cm_us``: a uniform change of the electron mobility scales every drift time,
+    t = (x / v_map + Δt) v_map / v, so the correction to the nominal x / v is Δt v_map / v."""
+    return delta_t_map_us * (map_velocity_cm_us / velocity_cm_us)
+
+
+def check_delta_t_map(corr_local, spacing_cm, map_velocity_cm_us=None):
+    """Raise if channel 0 of a local-frame correction map (x = 0 at the anode) looks like an
+    ABSOLUTE drift time instead of Δt: an absolute time grows as x / v (>= ~3 μs/cm in LAr),
+    a space-charge Δt is a small fraction of that."""
+    t = np.asarray(corr_local[..., 0], dtype=np.float64).mean(axis=(1, 2))
+    if len(t) < 2:
+        return
+    x = np.arange(len(t)) * float(spacing_cm[0])
+    slope = np.polyfit(x, t, 1)[0]
+    v_ref = map_velocity_cm_us if map_velocity_cm_us else 0.3     # 0.3 cm/μs: above any LAr drift velocity
+    if slope > 0.5 / v_ref:
+        raise ValueError(
+            f'SCE drift-correction channel 0 grows by {slope:.2f} us/cm along the drift: it looks like an '
+            f'absolute drift time, but channel 0 must be the delta t (actual minus nominal x / v_map) of '
+            f'compute_drift_corrections. Convert the map: delta_t = t_abs - x / v_map.')
+
+
 def compute_drift_corrections(
     efield_map,
     origin_cm,
@@ -246,9 +274,9 @@ def compute_drift_corrections(
     -------
     corrections : np.ndarray, shape (Nx, Ny, Nz, 3)
         Per-grid-point drift corrections. Channel 0 is the drift-TIME delta
-        (total_time - nominal_time) in μs; channels 1-2 are the transverse
-        spatial displacements [Δy, Δz] in cm. (Channel 0 is a time, not a
-        distance — it is consumed as t_drift by the SCE factory.)
+        (total_time - nominal_time) in μs at ``drift_velocity_cm_us``;
+        channels 1-2 are the transverse spatial displacements [Δy, Δz] in cm.
+        Save ``drift_velocity_cm_us`` with the map (see ``drift_time_correction``).
     """
     from scipy.interpolate import RegularGridInterpolator
 
@@ -370,10 +398,12 @@ def load_sce_per_volume(h5_path=_DEFAULT_SCE_PATH, volumes=None):
 
     Returns
     -------
-    list of (efield_fn, corr_fn)
-        Per-volume pairs of interpolation functions.
+    list of (efield_fn, corr_fn, map_velocity_cm_us)
+        Per-volume interpolation functions and the map's drift velocity.
         efield_fn: ``fn(positions_cm) -> (N, 3)`` E-field in V/cm.
-        corr_fn: ``fn(positions_cm) -> (N, 3)`` drift corrections in cm.
+        corr_fn: ``fn(positions_cm) -> (N, 3)`` drift corrections [Δt (μs), Δy (cm), Δz (cm)].
+        map_velocity_cm_us: the velocity Δt was computed at ('drift_velocity_cm_us'), or None
+        if the file does not record it.
     """
     from tools.utils import load_sce_data
 
@@ -407,6 +437,7 @@ def load_sce_per_volume(h5_path=_DEFAULT_SCE_PATH, volumes=None):
                 0.0,
                 origin[1] - vol.yz_center_cm[0],
                 origin[2] - vol.yz_center_cm[1]], dtype=np.float32)
+            check_delta_t_map(corr, spacing, vol_data.get('drift_velocity_cm_us'))
 
         efield_jnp = jnp.moveaxis(jnp.array(efield), -1, 0)
         corr_jnp = jnp.moveaxis(jnp.array(corr), -1, 0)
@@ -414,6 +445,6 @@ def load_sce_per_volume(h5_path=_DEFAULT_SCE_PATH, volumes=None):
 
         efield_fn = create_single_interpolation_fn(efield_jnp, origin_jnp, spacing)
         corr_fn = create_single_interpolation_fn(corr_jnp, origin_jnp, spacing)
-        results.append((efield_fn, corr_fn))
+        results.append((efield_fn, corr_fn, vol_data.get('drift_velocity_cm_us')))
 
     return results

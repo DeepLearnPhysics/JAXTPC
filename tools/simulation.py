@@ -333,7 +333,7 @@ class DetectorSimulator:
         self._print_summary()
 
     def _load_sce(self, include_electric_dist, electric_dist_path):
-        """Load per-volume SCE maps. Returns list of (efield_fn, corr_fn) or None."""
+        """Load per-volume SCE maps. Returns list of (efield_fn, corr_fn, map_velocity_cm_us) or None."""
         if not include_electric_dist:
             return None
         from tools.efield_distortions import load_sce_per_volume
@@ -383,21 +383,22 @@ class DetectorSimulator:
             # Real SCE — maps already in local frame from load_sce_per_volume.
             # For scan, all volumes must share one factory. Use volume 0's maps.
             # (Different per-volume SCE requires stacking maps — future work.)
-            efield_fn, corr_fn = sce_per_volume[0]
-            def sce_factory(ef=efield_fn, cf=corr_fn, nf=_nominal_field):
+            from tools.efield_distortions import drift_time_correction
+            efield_fn, corr_fn, v_map = sce_per_volume[0]
+            if v_map is None:                    # map without its velocity: assume the configured one
+                v_map = float(self._default_sim_params.velocity_cm_us)
+                print(f"   SCE map has no drift_velocity_cm_us: assuming its delta t was computed at {v_map:g} cm/us")
+            def sce_factory(ef=efield_fn, cf=corr_fn, nf=_nominal_field, vm=v_map):
                 def _sce(positions_cm, velocity_cm_us):
                     E_local = ef(positions_cm)
                     E_normalized = E_local / nf
                     corr = cf(positions_cm)
-                    # Channel 0 = t_drift (absolute, from path integration).
-                    # Compute delta_t relative to the runtime velocity so
-                    # corrected_time = t_nominal + delta_t = t_drift exactly,
-                    # regardless of what velocity is used.
-                    t_drift = corr[:, 0]
-                    delta_t = t_drift - positions_cm[:, 0] / velocity_cm_us
+                    # Channel 0 = delta t (actual minus nominal drift time) at the map's velocity vm.
+                    # The runtime velocity scales the electron mobility uniformly:
+                    # t = x / v + delta_t vm / v = (x + vm delta_t) / v.
                     return SCEOutputs(
                         efield_correction=E_normalized,
-                        drift_time_corr_us=delta_t,
+                        drift_time_corr_us=drift_time_correction(corr[:, 0], vm, velocity_cm_us),
                         drift_yz_corr_cm=corr[:, 1:3])
                 return _sce
         else:

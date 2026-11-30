@@ -24,8 +24,25 @@ an HDF5 file (`config/sce_jaxtpc.h5` by default) containing a `volume_0`,
     displacements `[Δy, Δz]` in cm. **Time is the primary quantity; the corrected
     drift distance is derived from it** (`distance = time × velocity`, in
     `drift.apply_drift_corrections`). This is a genuine footgun: it is easy to
-    assume channel 0 is a Δx distance like channels 1–2. It is not. The SCE
-    consumer reads it as `t_drift` (see `SCEOutputs.drift_time_corr_us`).
+    assume channel 0 is a Δx distance like channels 1–2. It is not. Nor is it an
+    absolute drift time: `load_sce_per_volume` raises if channel 0 grows like
+    `x / v` along the drift.
+
+### The map's drift velocity
+
+Δt is computed at the drift velocity `v_map` (at the nominal field) given to
+`compute_drift_corrections`; store it with the map as the per-volume attribute
+`drift_velocity_cm_us` (`save_sce_data(..., [{..., 'drift_velocity_cm_us': v}])`).
+At run time the simulator rescales Δt to its `SimParams.velocity_cm_us` = v
+(`drift_time_correction`):
+
+```python
+drift_time_corr_us = delta_t * v_map / v      # t = x / v + delta_t v_map / v = (x + v_map delta_t) / v
+```
+
+so the runtime velocity is a global mobility scale: every drift time scales as
+1 / v, and with v = v_map the drift time is exactly the map's. A map without the
+attribute is assumed to have been computed at the configured velocity.
 
 ### Per-side maps and the local frame
 
@@ -51,7 +68,7 @@ built on `jax.scipy.ndimage.map_coordinates`, `order=1`, `mode='nearest'`),
 vmapped over the three field components. `create_single_interpolation_fn` closes
 over one volume's map + grid metadata (`origin_cm`, `spacing_cm`) and returns a
 JIT-compatible `fn(positions_cm) → (N, 3)`. `load_sce_per_volume` returns one
-`(efield_fn, corr_fn)` pair per volume.
+`(efield_fn, corr_fn, map_velocity_cm_us)` triple per volume.
 
 ## Application in the drift step
 
