@@ -63,10 +63,18 @@ class TestOutputLayout:
         cfg = sim.config
         assert cfg.volumes[0].num_wires[0] != cfg.volumes[0].num_wires[2]
         assert set(signals) == set(PLANES)
-        assert set(hits) == set(PLANES) | {'group_to_track'}
+        assert set(hits) == set(PLANES) | {'group_to_track', 'in_window'}
         for v, p in PLANES:
             assert signals[(v, p)].shape == (
                 cfg.volumes[v].num_wires[p], cfg.num_time_steps)
+
+    def test_in_window_bits(self, sim, sim_results):
+        """One uint8 per deposit and volume, one bit per plane; padding has charge 0."""
+        _, hits, deposits = sim_results
+        w = np.asarray(hits['in_window'])
+        n_planes = len(sim.config.plane_names[0])
+        assert w.dtype == np.uint8 and w.shape == (len(deposits.volumes), sim.config.total_pad)
+        assert w.max() < (1 << n_planes)
 
 
 # ---------------------------------------------------------------------------
