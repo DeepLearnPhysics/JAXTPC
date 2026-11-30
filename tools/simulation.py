@@ -217,6 +217,12 @@ class DetectorSimulator:
             recombination_model=self.recomb_model,
         )
 
+        #: {name: path} of every data file the simulator loaded (response
+        #: kernels, SCE map, noise spectrum), for provenance
+        self.input_files = {}
+        if cfg.include_intrinsic_noise:
+            self.input_files['noise_spectrum'] = cfg.noise_spectrum_path
+
         # Load SCE maps (per-volume, converted to local frame)
         sce_per_volume = self._load_sce(include_electric_dist, electric_dist_path)
         self._include_sce = sce_per_volume is not None
@@ -252,6 +258,7 @@ class DetectorSimulator:
             if not os.path.exists(pixel_response_path) and os.path.exists(pixlar_path):
                 pixel_response_path = pixlar_path
             self.pixel_response_path = pixel_response_path
+            self.input_files['pixel_response'] = pixel_response_path
             self.response_kernels = load_pixel_response_kernel(
                 pixel_response_path,
                 num_s=d.num_s,
@@ -269,6 +276,11 @@ class DetectorSimulator:
                     calculate_max_diffusion_sigmas(
                         global_max_drift, d.velocity_cm_us, d.trans_cm2_us,
                         d.long_cm2_us, spacing, cfg.time_step_us)
+            kernel_dir = response_path or os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), 'responses')
+            for plane_type in dict.fromkeys(cfg.plane_names[0]):
+                self.input_files[f'response_{plane_type}'] = os.path.join(
+                    kernel_dir, f'{plane_type}_plane_kernel.npz')
             self.response_kernels = load_response_kernels(
                 response_path=response_path,
                 num_s=d.num_s,
@@ -351,6 +363,7 @@ class DetectorSimulator:
             electric_dist_path = os.path.join(
                 os.path.dirname(os.path.dirname(__file__)), 'config', 'sce_jaxtpc.h5')
         print(f"   Loading SCE maps from {electric_dist_path}...")
+        self.input_files['sce'] = electric_dist_path
         return load_sce_per_volume(electric_dist_path, volumes=self._sim_config.volumes)
 
     def _print_summary(self):

@@ -56,6 +56,7 @@ from tools.geometry import generate_detector
 from tools.loader import ParticleStepExtractor, build_deposit_data, compute_interaction_ids
 
 from production.save import (
+    input_file_record, write_input_files,
     write_config_sensor, write_config_step, write_config_hits,
     save_event_sensor, save_event_step, save_event_hits,
     encode_correspondence_csr, encode_correspondence_csr_pixel,
@@ -621,6 +622,8 @@ def main():
                 'pixel_response_sha256': hashlib.sha256(fb.read()).hexdigest()}
 
     # ---- Batch timestamp + git provenance (shared across all sources) ----
+    # path and sha256 of the data files the simulator loaded, in every output
+    input_record = input_file_record(simulator.input_files)
     batch_timestamp = int(time.time())
     batch_ts_str = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(batch_timestamp))
 
@@ -865,6 +868,7 @@ def main():
                                       dataset_name, sources, n_events, thr, grp, det_yaml,
                                       digitization_config=dig_config, provenance=provenance,
                                       pixel_units=pixel_units)
+                        write_input_files(fo, input_record)
                     continue
                 write_config_sensor(
                     fs, cfg, params, simulator.recomb_model, dataset_name,
@@ -879,6 +883,9 @@ def main():
                         fh, cfg, dataset_name, file_index, sources, n_events,
                         event_start, args.group_size, args.gap_threshold,
                         provenance=provenance)
+                for fo in (fs, fe, fh):
+                    if fo is not None:
+                        write_input_files(fo, input_record)
         except BaseException:
             _close_outputs(wsets)
             raise

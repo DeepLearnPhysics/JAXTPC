@@ -204,6 +204,27 @@ def write_config_sensor(f, cfg, params, recomb_model, dataset_name, file_index,
         g.attrs['n_bits'] = digitization_config.n_bits
 
 
+def input_file_record(paths):
+    """{name: {'path', 'sha256'}} of the simulator's input files."""
+    import hashlib
+    out = {}
+    for name, p in paths.items():
+        h = hashlib.sha256()
+        with open(p, 'rb') as fb:
+            for block in iter(lambda: fb.read(1 << 20), b''):
+                h.update(block)
+        out[name] = {'path': os.path.abspath(p), 'sha256': h.hexdigest()}
+    return out
+
+
+def write_input_files(f, record):
+    """config/input_files/<name> with attributes path and sha256."""
+    g = f.require_group('config').require_group('input_files')
+    for name, d in record.items():
+        if name not in g:
+            g.create_group(name).attrs.update(d)
+
+
 def write_config_step(f, cfg, dataset_name, file_index, source_file,
                       n_events, global_offset, group_size, gap_threshold_mm,
                       provenance=None):
