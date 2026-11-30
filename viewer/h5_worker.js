@@ -1,6 +1,10 @@
 import h5wasm from 'https://cdn.jsdelivr.net/npm/h5wasm@0.10.1/dist/esm/hdf5_hl.js';
+import { install_plugins } from 'https://cdn.jsdelivr.net/npm/h5wasm-plugins@0.3.0/index.mjs';
 
 let mod, stepF, hitsF, sensorF, lablF, optF, maxTime, nEvents, nVolumes, nPlanes;
+// Format 3 (edep-sim step file input): steps come from the edep-sim step file,
+// charge and groups from step_deposit (rows = step-file rows, via step_index).
+let depoF = null, isFormat3 = false;
 let hasSensor = false;
 let hasLabl = false;
 let hasOptical = false;
@@ -25,6 +29,53 @@ function entryKey(f, idx) {
   const k2 = 'entry_' + String(idx).padStart(6, '0');
   if (f && f.get(k2)) return k2;
   return 'event_' + String(idx).padStart(3, '0');
+}
+
+// Attribute of a file's /config group (undefined when there is none: the
+// edep-sim step file of format 3 has no config).
+function cfgAttr(f, name) {
+  const c = f && f.get('config');
+  return c ? readAttr(c, name) : undefined;
+}
+
+// Per-entry cells of one hits plane, flattened: group id, charge and the
+// coordinates in `coords` (e.g. ['wire', 'time']). Format 3 stores
+// group_center_<c> + offset_<c> and an integer charge with a scale_factor;
+// format 2 stores center_<c>s + delta_<c>s and charges relative to the peak.
+function decodeHitsPlane(g, coords) {
+  const grpIds = new Int32Array(g.get('group_ids').value);
+  const grpSz = new Uint16Array(g.get('group_sizes').value);
+  const nG = grpIds.length;
+  let nEnt = 0; for (let i = 0; i < nG; i++) nEnt += grpSz[i];
+  const f3 = !!g.get('group_center_' + coords[0]);
+  const f2Name = { wire: 'wires', time: 'times', py: 'py', pz: 'pz' };
+  const centers = coords.map(c => new Int16Array(
+    g.get(f3 ? 'group_center_' + c : 'center_' + f2Name[c]).value));
+  const offsets = coords.map(c => new Int8Array(
+    g.get(f3 ? 'offset_' + c : 'delta_' + f2Name[c]).value));
+  const out = coords.map(() => new Int32Array(nEnt));
+  const gid = new Int32Array(nEnt), ch = new Float32Array(nEnt);
+  let q = null, scale = 1, peak = null;
+  if (f3) {
+    const qDs = g.get('charge');
+    q = qDs.value; scale = readAttr(qDs, 'scale_factor') || 1;
+  } else {
+    peak = new Float32Array(g.get('peak_charges').value);
+    const i16 = g.get('charges_i16');
+    q = i16 ? new Int16Array(i16.value) : new Uint16Array(g.get('charges_u16').value);
+    scale = i16 ? 1 / 32767 : 1 / 65535;
+  }
+  let s = 0;
+  for (let i = 0; i < nG; i++) {
+    const sz = grpSz[i];
+    for (let j = 0; j < sz; j++) {
+      for (let c = 0; c < coords.length; c++) out[c][s + j] = centers[c][i] + offsets[c][s + j];
+      gid[s + j] = grpIds[i];
+      ch[s + j] = (peak ? peak[i] : 1) * q[s + j] * scale;
+    }
+    s += sz;
+  }
+  return { coords: out, gid, ch, n: nEnt };
 }
 
 function readF16(ds) {
@@ -95,13 +146,43 @@ function aggregateDisplay(pk, ch, mod2) {
   return { w, t, c, n: nd };
 }
 
+// Format 3: one volume's steps, gathered from the edep-sim step columns by
+// step_deposit's step_index; groups from its group_runs (1-based, as in hits).
+function volumeFromStepDeposit(vg, step) {
+  const di = new Uint32Array(vg.get('step_index').value);
+  const n = di.length;
+  const pos = new Float32Array(n * 3), de = new Float32Array(n);
+  const tids = new Int32Array(n), t0 = new Float32Array(n), charge = new Float32Array(n);
+  const q = vg.get('charge').value;
+  let si = 0;
+  for (let i = 0; i < n; i++) {
+    si += di[i];
+    pos[i * 3] = step.pos[si * 3]; pos[i * 3 + 1] = step.pos[si * 3 + 1]; pos[i * 3 + 2] = step.pos[si * 3 + 2];
+    de[i] = step.de[si]; tids[i] = step.tid[si]; t0[i] = step.t[si] / 1000;  // ns -> us
+    charge[i] = q[i];
+  }
+  const runs = new Uint16Array(vg.get('group_runs').value);
+  const gids = new Int32Array(n);
+  let r0 = 0;
+  for (let g = 0; g < runs.length; g++) { gids.fill(g + 1, r0, r0 + runs[g]); r0 += runs[g]; }
+  return { n, pos, de, tids, t0, charge, gids };
+}
+
 function decodeEvent(idx) {
-  const key = entryKey(stepF, idx);
-  const sEvt = stepF.get(key);
+  const key = entryKey(isFormat3 ? depoF : stepF, idx);
+  const sEvt = isFormat3 ? depoF.get(key) : stepF.get(key);
   const cEvt = hitsF.get(key);
   const lEvt = hasLabl ? lablF.get(key) : null;
-  const srcIdx = readAttr(sEvt, 'source_event_idx') || idx;
+  const srcAttr = readAttr(sEvt, 'source_event_idx');
+  const srcIdx = srcAttr != null ? srcAttr : idx;
   const nVol = readAttr(sEvt, 'n_volumes') || nVolumes;
+
+  let step = null;
+  if (isFormat3) {
+    const e = stepF.get(entryKey(stepF, srcIdx));
+    step = { pos: e.get('positions').value, de: e.get('de').value,
+             t: e.get('t').value, tid: e.get('track_id').value };
+  }
 
   const volumes = [];
   for (let v = 0; v < nVol; v++) {
@@ -109,22 +190,30 @@ function decodeEvent(idx) {
     const vg = sEvt.get(vKey);
     if (!vg) { volumes.push({ n: 0, planes: {} }); continue; }
 
-    const n = readAttr(vg, 'n_actual') || 0;
+    const vol3 = isFormat3 ? volumeFromStepDeposit(vg, step) : null;
+    const n = isFormat3 ? vol3.n : (readAttr(vg, 'n_actual') || 0);
     if (n === 0) { volumes.push({ n: 0, planes: {} }); continue; }
 
-    const posStep = readAttr(vg, 'pos_step_mm');
-    const origin = [readAttr(vg, 'pos_origin_x'), readAttr(vg, 'pos_origin_y'), readAttr(vg, 'pos_origin_z')];
-    const posRaw = vg.get('positions').value;
-    const pos = new Float32Array(n * 3);
-    for (let i = 0; i < n * 3; i++) pos[i] = posRaw[i] * posStep + origin[i % 3];
+    let pos, de;
+    if (isFormat3) {
+      pos = vol3.pos; de = vol3.de;
+    } else {
+      const posStep = readAttr(vg, 'pos_step_mm');
+      const origin = [readAttr(vg, 'pos_origin_x'), readAttr(vg, 'pos_origin_y'), readAttr(vg, 'pos_origin_z')];
+      const posRaw = vg.get('positions').value;
+      pos = new Float32Array(n * 3);
+      for (let i = 0; i < n * 3; i++) pos[i] = posRaw[i] * posStep + origin[i % 3];
+      de = readF16(vg.get('de'));
+    }
 
-    const de = readF16(vg.get('de'));
-
-    // Per-volume per-particle decomposition (hits owns deposit_to_group)
+    // Per-volume per-particle decomposition (format 2: hits owns
+    // deposit_to_group; format 3: step_deposit's group_runs)
     const volPlanes = {};
     const iVol = cEvt.get(vKey);
     let gids;
-    if (iVol && iVol.get('deposit_to_group')) {
+    if (isFormat3) {
+      gids = vol3.gids;
+    } else if (iVol && iVol.get('deposit_to_group')) {
       const d2gDs = iVol.get('deposit_to_group');
       gids = new Int32Array(d2gDs.value);
     } else {
@@ -134,7 +223,8 @@ function decodeEvent(idx) {
     // Per-deposit labels via labl (optional). labl carries
     // deposit_to_track (N,) FK + per-unique-track dimension table
     // (track_ids, track_pdg, track_interaction, track_ancestor).
-    let tids = null, pdg = null, ancTids = null, intIds = null;
+    // Format 3: the step file's track_id (mctruth particle row).
+    let tids = isFormat3 ? vol3.tids : null, pdg = null, ancTids = null, intIds = null;
     if (lEvt) {
       const lVol = lEvt.get(vKey);
       const d2tDs = lVol && lVol.get('deposit_to_track');
@@ -166,8 +256,8 @@ function decodeEvent(idx) {
 
     // t0_us (float16) and drift arrival time
     let t0 = null, arrivalTime = null;
-    if (vg.get('t0_us')) {
-      t0 = readF16(vg.get('t0_us'));
+    if (isFormat3 || vg.get('t0_us')) {
+      t0 = isFormat3 ? vol3.t0 : readF16(vg.get('t0_us'));
       arrivalTime = new Float32Array(n);
       for (let i = 0; i < n; i++) {
         const driftDist = Math.abs(pos[i * 3] - volAnodes[v]);
@@ -179,38 +269,9 @@ function decodeEvent(idx) {
         // Pixel mode: decode (py, pz, time) voxels → 3 projected planes
         const g = iVol.get('Pixel');
         if (g && g.get('group_ids')) {
-          const grpIds = new Int32Array(g.get('group_ids').value);
-          const grpSz = new Uint16Array(g.get('group_sizes').value);
-          const cpy = new Int16Array(g.get('center_py').value);
-          const cpz = new Int16Array(g.get('center_pz').value);
-          const ct = new Int16Array(g.get('center_times').value);
-          const pc = new Float32Array(g.get('peak_charges').value);
-          const dpy = new Int8Array(g.get('delta_py').value);
-          const dpz = new Int8Array(g.get('delta_pz').value);
-          const dti = new Int8Array(g.get('delta_times').value);
-          const hasI16 = g.get('charges_i16');
-          const chArr = hasI16 ? new Int16Array(hasI16.value)
-                               : new Uint16Array(g.get('charges_u16').value);
-          const chScale = hasI16 ? 32767 : 65535;
-          const nG = grpIds.length;
-          let nEnt = 0; for (let i = 0; i < nG; i++) nEnt += grpSz[i];
-
-          // Decode all voxels
-          const allPy = new Int32Array(nEnt), allPz = new Int32Array(nEnt);
-          const allT = new Int32Array(nEnt), allGid = new Int32Array(nEnt);
-          const allCh = new Float32Array(nEnt);
-          let s = 0;
-          for (let i = 0; i < nG; i++) {
-            const sz = grpSz[i];
-            for (let j = 0; j < sz; j++) {
-              allPy[s+j] = cpy[i] + dpy[s+j];
-              allPz[s+j] = cpz[i] + dpz[s+j];
-              allT[s+j] = ct[i] + dti[s+j];
-              allGid[s+j] = grpIds[i];
-              allCh[s+j] = pc[i] * chArr[s+j] / chScale;
-            }
-            s += sz;
-          }
+          const h = decodeHitsPlane(g, ['py', 'pz', 'time']);
+          const [allPy, allPz, allT] = h.coords;
+          const allGid = h.gid, allCh = h.ch, nEnt = h.n;
 
           // Project into 3 planes
           // Y-T: pk = py * maxTime + time
@@ -241,27 +302,11 @@ function decodeEvent(idx) {
           const g = iVol.get(pl);
           if (!g || !g.get('group_ids')) continue;
 
-          const grpIds = new Int32Array(g.get('group_ids').value);
-          const grpSz = new Uint16Array(g.get('group_sizes').value);
-          const cw = new Int16Array(g.get('center_wires').value);
-          const ct = new Int16Array(g.get('center_times').value);
-          const pc = new Float32Array(g.get('peak_charges').value);
-          const dwi = new Int8Array(g.get('delta_wires').value);
-          const dti = new Int8Array(g.get('delta_times').value);
-          const cu16 = new Uint16Array(g.get('charges_u16').value);
-          const nG = grpIds.length;
-          let nEnt = 0; for (let i = 0; i < nG; i++) nEnt += grpSz[i];
-          const pk = new Int32Array(nEnt), gid = new Int32Array(nEnt), ch = new Float32Array(nEnt);
-          let s = 0;
-          for (let i = 0; i < nG; i++) {
-            const sz = grpSz[i];
-            for (let j = 0; j < sz; j++) {
-              pk[s+j] = (cw[i] + dwi[s+j]) * maxTime + (ct[i] + dti[s+j]);
-              gid[s+j] = grpIds[i];
-              ch[s+j] = pc[i] * cu16[s+j] / 65535;
-            }
-            s += sz;
-          }
+          const h = decodeHitsPlane(g, ['wire', 'time']);
+          const [hw, ht] = h.coords;
+          const nEnt = h.n, gid = h.gid, ch = h.ch;
+          const pk = new Int32Array(nEnt);
+          for (let i = 0; i < nEnt; i++) pk[i] = hw[i] * maxTime + ht[i];
           const disp = aggregateDisplay(pk, ch, maxTime);
           volPlanes[pl] = { corrPK: pk, corrGID: gid, corrCH: ch, nCorr: nEnt,
             dispW: disp.w, dispT: disp.t, dispCH: disp.c, nDisp: disp.n };
@@ -269,7 +314,8 @@ function decodeEvent(idx) {
       }
     }
 
-    volumes.push({ pos, de, tids, gids, pdg, ancTids, intIds, t0, arrivalTime, n, planes: volPlanes });
+    const charge = isFormat3 ? vol3.charge : null;  // electrons per step (step_deposit)
+    volumes.push({ pos, de, charge, tids, gids, pdg, ancTids, intIds, t0, arrivalTime, n, planes: volPlanes });
   }
 
   // Pixel without sensor: cache inst-derived signal for decodeSensor
@@ -589,6 +635,12 @@ self.onmessage = async function(e) {
   const { action } = e.data;
   if (action === 'init') {
     mod = await h5wasm.ready;
+    // Filters of run_batch --codec (default blosc-zstd); gzip is built in.
+    try {
+      await install_plugins(mod, ['blosc', 'zstd', 'lz4', 'lzf']);
+    } catch (err) {
+      console.warn('h5wasm-plugins not installed (only gzip files readable):', err);
+    }
     const base = e.data.base;
     const manifest = e.data.manifest;
     const stepKey = manifest.step || manifest.seg;
@@ -597,6 +649,13 @@ self.onmessage = async function(e) {
     mountUrl(base + '/' + hitsKey, 'hits.h5');
     stepF = new h5wasm.File('/step.h5', 'r');
     hitsF = new h5wasm.File('/hits.h5', 'r');
+    if (manifest.step_deposit) {
+      mountUrl(base + '/' + manifest.step_deposit, 'step_deposit.h5');
+      depoF = new h5wasm.File('/step_deposit.h5', 'r');
+      isFormat3 = true;
+    }
+    // Run-level config: JAXTPC's step file (format 2) or step_deposit (format 3)
+    const runF = isFormat3 ? depoF : stepF;
 
     // Sensor file is optional for pixel (signal derivable from inst)
     if (manifest.sensor) {
@@ -613,27 +672,27 @@ self.onmessage = async function(e) {
     }
 
     // Verify run_id consistency across files
-    const stepRid = readAttr(stepF.get('config'), 'run_id');
-    const hitsRid = readAttr(hitsF.get('config'), 'run_id');
+    const stepRid = cfgAttr(runF, 'run_id');
+    const hitsRid = cfgAttr(hitsF, 'run_id');
     if (stepRid != null && hitsRid != null && stepRid !== hitsRid) {
       throw new Error(`run_id mismatch: step=${stepRid}, hits=${hitsRid}`);
     }
     if (hasSensor) {
-      const sensorRid = readAttr(sensorF.get('config'), 'run_id');
+      const sensorRid = cfgAttr(sensorF, 'run_id');
       if (stepRid != null && sensorRid != null && stepRid !== sensorRid) {
         throw new Error(`run_id mismatch: step=${stepRid}, sensor=${sensorRid}`);
       }
     }
     if (hasLabl) {
-      const lablRid = readAttr(lablF.get('config'), 'run_id');
+      const lablRid = cfgAttr(lablF, 'run_id');
       if (stepRid != null && lablRid != null && stepRid !== lablRid) {
         throw new Error(`run_id mismatch: step=${stepRid}, labl=${lablRid}`);
       }
     }
 
     maxTime = readAttr(hitsF.get('config'), 'num_time_steps');
-    nEvents = readAttr(stepF.get('config'), 'n_events');
-    nVolumes = readAttr(stepF.get('config'), 'n_volumes') || 2;
+    nEvents = cfgAttr(runF, 'n_events');
+    nVolumes = cfgAttr(runF, 'n_volumes') || 2;
     const nwRaw = hitsF.get('config/num_wires').value;
     nPlanes = nwRaw.length / nVolumes;
     isPixel = (nPlanes === 0);
@@ -657,9 +716,10 @@ self.onmessage = async function(e) {
           for (let i = 0; i < dpy.length; i++) { pyS += dpy[i]; pzS += dpz[i]; if (pyS > pyMax) pyMax = pyS; if (pzS > pzMax) pzMax = pzS; }
           if (pyMax + 1 > maxPyVal) maxPyVal = pyMax + 1;
           if (pzMax + 1 > maxPzVal) maxPzVal = pzMax + 1;
-        } else if (pg.get('center_py')) {
-          const cpy = new Int16Array(pg.get('center_py').value);
-          const cpz = new Int16Array(pg.get('center_pz').value);
+        } else if (pg.get('center_py') || pg.get('group_center_py')) {
+          const f3 = !!pg.get('group_center_py');
+          const cpy = new Int16Array(pg.get(f3 ? 'group_center_py' : 'center_py').value);
+          const cpz = new Int16Array(pg.get(f3 ? 'group_center_pz' : 'center_pz').value);
           for (let i = 0; i < cpy.length; i++) {
             if (cpy[i] + 1 > maxPyVal) maxPyVal = cpy[i] + 1;
             if (cpz[i] + 1 > maxPzVal) maxPzVal = cpz[i] + 1;
@@ -678,7 +738,7 @@ self.onmessage = async function(e) {
     }
     // Read volume ranges (n_volumes, 3, 2) in mm
     let volRanges = null;
-    const vrDs = stepF.get('config/volume_ranges');
+    const vrDs = runF.get('config/volume_ranges');
     if (vrDs) {
       const vr = new Float32Array(vrDs.value);
       volRanges = [];

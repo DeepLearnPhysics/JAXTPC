@@ -1433,10 +1433,13 @@ function highlightFromGroup(gid, volIdx){
     const nSeg=segs?segs.length:0;
     let avgDE=0;
     if(segs&&vd){for(const si2 of segs) avgDE+=vd.de[si2]; avgDE/=nSeg;}
+    // Format 3: electrons of the group after recombination (step_deposit)
+    let qStr='';
+    if(segs&&vd&&vd.charge){let q=0; for(const si2 of segs) q+=vd.charge[si2]; qStr=` \u00B7 Q ${q.toExponential(2)} e\u207B`;}
     const trackId=(segs&&vd&&vd.tids)?vd.tids[si0]:'?';
     const pdgCode=(segs&&vd&&vd.pdg)?vd.pdg[si0]:0;
     let totalHL=0; for(const a of hlMap.values()) totalHL+=a.length;
-    setStatus(`Grp ${gid} \u00B7 Trk ${trackId} \u00B7 ${pdgName(pdgCode)} (${pdgCode}) \u00B7 ${nSeg} seg \u00B7 dE ${avgDE.toFixed(3)} \u00B7 ${totalHL} px`);
+    setStatus(`Grp ${gid} \u00B7 Trk ${trackId} \u00B7 ${pdgName(pdgCode)} (${pdgCode}) \u00B7 ${nSeg} seg \u00B7 dE ${avgDE.toFixed(3)}${qStr} \u00B7 ${totalHL} px`);
   }
 }
 

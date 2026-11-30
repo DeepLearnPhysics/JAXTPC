@@ -35,6 +35,20 @@ python3 viewer/serve_viewer.py production_run/ --dataset myrun --port 9000
 
 Supports both flat directories (`production_run/*.h5`) and subdirectory layouts
 (`production_run/{step,hits,sensor}/`, plus optional `production_run/labl/`).
+File names are `{dataset}_{kind}_{suffix}.h5`, the suffix being the batch number
+(`0000`) or the `--merge-output` name (e.g. dprod's `jaxtpc_wire_j000000-000000`).
+
+**Format 3** (run_batch on an edep-sim step file) writes `step_deposit/` instead
+of `step/`. The viewer then draws the steps of the edep-sim step file (the one
+recorded in step_deposit's config, or `--step PATH`) with step_deposit's groups
+and charge (shown per group on hover), and the step file's `track_id`:
+
+```bash
+python3 viewer/serve_viewer.py chain/2A_jaxtpc_wire/ --step chain/1_edepsim/edepsim_step.h5
+```
+
+Compressed output (`--codec`, default blosc-zstd) is read with the blosc, zstd,
+lz4 and lzf filters of `h5wasm-plugins`, loaded from the CDN with h5wasm.
 
 ### Controls
 
@@ -53,6 +67,11 @@ Supports both flat directories (`production_run/*.h5`) and subdirectory layouts
 
 Generates a rotating 3D point cloud GIF cycling through color modes:
 Energy Deposit, Track ID, PDG, Ancestor ID, Interaction ID.
+
+For format 3 pass the edep-sim step file, and `--step-deposit` with the JAXTPC
+step_deposit file to draw only the steps inside the volumes (`--event` is then
+the step_deposit entry). Modes: Energy Deposit and Track ID (the step file's
+`track_id`).
 
 The categorical color modes pull labels from the matching `labl/` file
 (auto-detected next to the step path). If no labl file is found, only the
@@ -98,6 +117,7 @@ python3 viewer/export_gif.py path/to/sim_step_0000.h5 -e 0 -o event.mp4
 | `--emph-amt` | 0.75 | dE emphasis amount (0=uniform, 1=full) |
 | `--light` | off | Light background mode |
 | `--labl` | auto | Override labl path (auto-detected sibling by default) |
+| `--step-deposit` | none | Format 3: step_deposit file selecting the steps of each volume |
 
 ### Performance
 
