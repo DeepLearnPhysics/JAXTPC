@@ -6,6 +6,11 @@ Reads simulation output from the three file types produced by
     sensor — sparse thresholded raw readout
     step   — 3D truth energy deposits (per-volume)
     hits   — per-particle charge attribution at sensor elements
+
+Format 3 (run_batch on an edep-sim step file) writes step_deposit instead of
+step: the steps are in the edep-sim step file, and step_deposit adds per volume
+the step rows, charge, photons and groups. ``load_event_step`` reads both into
+the same per-volume layout; ``load_event_hits`` reads either hits format.
 """
 
 import os
@@ -30,12 +35,18 @@ _PLANE_LABELS = {0: 'U', 1: 'V', 2: 'Y'}
 # File paths
 # =============================================================================
 
-def get_file_paths(production_dir, dataset, file_index):
-    """Return (sensor_path, step_path, hits_path) for a given batch file."""
+def get_file_paths(production_dir, dataset, file_index,
+                   stems=('sensor', 'step', 'hits')):
+    """Return (sensor_path, step_path, hits_path) for a given batch file.
+
+    file_index is the batch number (0 -> ``_0000``) or the file suffix as a
+    string (``--merge-output`` name, e.g. ``'jaxtpc_wire_j000000-000000'``).
+    ``stems`` selects other kinds, e.g. ``('step_deposit',)`` (format 3).
+    """
+    suffix = file_index if isinstance(file_index, str) else f'{file_index:04d}'
     return tuple(
-        os.path.join(production_dir, stem,
-                     f'{dataset}_{stem}_{file_index:04d}.h5')
-        for stem in ('sensor', 'step', 'hits')
+        os.path.join(production_dir, stem, f'{dataset}_{stem}_{suffix}.h5')
+        for stem in stems
     )
 
 
@@ -260,19 +271,27 @@ def load_event_sensor(sensor_path, event_idx, as_sparse=False):
 # Segment loading
 # =============================================================================
 
-def load_event_step(step_path, event_idx):
+def load_event_step(step_path, event_idx, step_deposit_path=None):
     """Load one event's 3D truth deposits (per-volume).
 
     Per the design (see particle-imaging-models/docs/DATASET_DESIGN.md),
     step holds pure physics only. Group/instance fields live in hits,
     per-track labels in labl.
 
+    Format 3: ``step_path`` is the edep-sim step file and ``step_deposit_path``
+    the JAXTPC step_deposit file made from it; ``event_idx`` is the entry of
+    step_deposit (its ``source_event_idx`` selects the step-file entry).
+
     Returns
     -------
     volumes : list of dict, one per volume. Each has:
         positions_mm (N, 3), de (N,), dx (N,), theta (N,), phi (N,),
         t0_us (N,), charge (N,), photons (N,), n_actual (int).
+        Format 3 adds group (N,) (1-based, as in hits), track_id (N,)
+        (mctruth particle row), in_window (N,) and step_index (N,) (step-file row).
     """
+    if step_deposit_path is not None:
+        return _load_event_step3(step_path, step_deposit_path, event_idx)
     with h5py.File(step_path, 'r') as f:
         evt = f[entry_key(event_idx)]
         n_volumes = int(evt.attrs.get('n_volumes', 2))
@@ -313,12 +332,78 @@ def load_event_step(step_path, event_idx):
     return volumes
 
 
+def _load_event_step3(step_path, step_deposit_path, event_idx):
+    """load_event_step for format 3 (edep-sim step + step_deposit)."""
+    with h5py.File(step_deposit_path, 'r') as f:
+        entry = find_entry(f, event_idx)
+        attrs = f[entry].attrs
+        src = int(attrs.get('source_event_idx', event_idx))
+        n_volumes = int(attrs['n_volumes'])
+    depo = load_step_deposit(step_deposit_path, entry)
+    step = load_step3(step_path, src)
+    volumes = []
+    for v in range(n_volumes):
+        d = depo.get(v)
+        if d is None or len(d['step_index']) == 0:
+            volumes.append({'n_actual': 0})
+            continue
+        rows = d['step_index']
+        volumes.append({
+            'positions_mm': step['positions_mm'][rows],
+            'de': step['de'][rows].astype(np.float32),
+            'dx': step['dx'][rows].astype(np.float32),
+            'theta': step['theta'][rows].astype(np.float32),
+            'phi': step['phi'][rows].astype(np.float32),
+            't0_us': (step['t'][rows] / np.float32(1000.0)).astype(np.float32),
+            'charge': d['charge'].astype(np.float32),
+            'photons': d['photons'].astype(np.float32),
+            'group': d['group'],
+            'track_id': step['track_id'][rows],
+            'in_window': d['in_window'],
+            'step_index': rows,
+            'n_actual': len(rows),
+        })
+    return volumes
+
+
+def group_to_track_from_step(volumes):
+    """Format 3: per volume, the track_id of each group's first step, indexed
+    by the 1-based group id (entry 0 unused, -1) — the group_to_track that
+    format 2 hits files carry. ``volumes`` is ``load_event_step`` output."""
+    out = []
+    for vol in volumes:
+        if vol.get('n_actual', 0) == 0:
+            out.append(np.array([-1], dtype=np.int32))
+            continue
+        g = vol['group']
+        first = np.r_[True, g[1:] != g[:-1]]
+        out.append(np.r_[-1, vol['track_id'][first]].astype(np.int32))
+    return out
+
+
 # =============================================================================
 # Correspondence loading
 # =============================================================================
 
+def _decode_plane_hits3(g, coords):
+    """Format 3 plane (group_center_<c> + offset_<c>, integer charge times
+    its scale_factor): flat per-coordinate arrays, group ids, charges, count."""
+    sizes = g['group_sizes'][()].astype(np.int64)
+    cols = [np.repeat(g[f'group_center_{c}'][()].astype(np.int32), sizes)
+            + g[f'offset_{c}'][()].astype(np.int32) for c in coords]
+    gid = np.repeat(g['group_ids'][()].astype(np.int32), sizes)
+    ch = (g['charge'][()] * float(g['charge'].attrs['scale_factor'])).astype(np.float32)
+    return cols, gid, ch, int(sizes.sum())
+
+
+def _is_pixel_hits(g):
+    return 'delta_py' in g or 'offset_py' in g
+
 def _decode_plane_hits(g, num_time_steps):
     """Decode one plane's CSR correspondence into flat arrays."""
+    if 'group_center_wire' in g:
+        (w, t), gid, ch, n = _decode_plane_hits3(g, ('wire', 'time'))
+        return w * num_time_steps + t, gid, ch, n
     grp_ids = g['group_ids'][:]
     grp_sizes = g['group_sizes'][:]
     center_wires = g['center_wires'][:]
@@ -351,6 +436,9 @@ def _decode_plane_hits(g, num_time_steps):
 
 def _decode_plane_hits_pixel(g):
     """Decode one pixel plane's CSR correspondence into flat arrays."""
+    if 'group_center_py' in g:
+        (py, pz, t), gid, ch, n = _decode_plane_hits3(g, ('py', 'pz', 'time'))
+        return py, pz, t, gid, ch, n
     grp_ids = g['group_ids'][:]
     grp_sizes = g['group_sizes'][:]
     center_py = g['center_py'][:]
@@ -395,7 +483,7 @@ def _decode_plane_hits_pixel(g):
 
 
 def load_event_hits(hits_path, event_idx, num_time_steps=None,
-                    n_volumes=None, max_planes=3):
+                    n_volumes=None, max_planes=3, group_to_track=None):
     """Load correspondence and derive track labels + diffused charge.
 
     Parameters
@@ -408,6 +496,9 @@ def load_event_hits(hits_path, event_idx, num_time_steps=None,
     n_volumes : int, optional
         If ``None``, read from hits ``/config`` attrs.
     max_planes : int
+    group_to_track : list of arrays, optional
+        Per volume, track id of each group. Format 3 hits do not carry it:
+        pass ``group_to_track_from_step(load_event_step(...))``.
 
     Returns
     -------
@@ -417,7 +508,8 @@ def load_event_hits(hits_path, event_idx, num_time_steps=None,
         {(vol, plane): (num_wires, num_time) ndarray}
     group_to_track : list of arrays, one per volume
     deposit_to_group : list of arrays, one per volume (per-deposit group id;
-        row-aligned with step deposits in the same volume; None where missing)
+        row-aligned with step deposits in the same volume; None where missing,
+        and always None in format 3: the groups are load_event_step's 'group')
     qs_fractions : list of arrays, one per volume (per-deposit fraction of
         its group's recombined charge; None where missing)
     """
@@ -452,6 +544,11 @@ def load_event_hits(hits_path, event_idx, num_time_steps=None,
                 g2t_per_vol.append(np.array([0], dtype=np.int32))
                 d2g_per_vol.append(None)
                 qs_per_vol.append(None)
+        if group_to_track is not None:
+            g2t_per_vol = [np.asarray(g) for g in group_to_track]
+        elif f['config'].attrs.get('format_version', 2) >= 3:
+            raise ValueError('format 3 hits have no group_to_track: pass '
+                             'group_to_track=group_to_track_from_step(load_event_step(...))')
 
         for v in range(n_volumes):
             vol_key = f'volume_{v}'
@@ -464,7 +561,7 @@ def load_event_hits(hits_path, event_idx, num_time_steps=None,
                 if not isinstance(g, h5py.Group) or 'group_ids' not in g:
                     continue
 
-                is_pixel = 'delta_py' in g
+                is_pixel = _is_pixel_hits(g)
                 p = {'U': 0, 'V': 1, 'Y': 2, 'Pixel': 0}.get(plabel, 0)
 
                 if is_pixel:
@@ -555,7 +652,7 @@ def load_correspondence(hits_path, event_idx, v, num_time_steps=None):
             g = vg[plabel]
             if not isinstance(g, h5py.Group) or 'group_ids' not in g:
                 continue
-            if 'delta_py' in g:
+            if _is_pixel_hits(g):
                 py, pz, t, gid, ch, _ = _decode_plane_hits_pixel(g)
                 planes[plabel] = dict(pixel_y=py, pixel_z=pz,
                                       time=t, charge=ch, gid=gid)

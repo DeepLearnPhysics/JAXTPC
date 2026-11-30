@@ -8,6 +8,8 @@ Usage:
     python3 viewer/export_gif.py path/to/sim_step_0000.h5 --event 0
     python3 viewer/export_gif.py path/to/sim_step_0000.h5 -e 0 -o rotate.mp4 --fps 30
     python3 viewer/export_gif.py path/to/sim_step_0000.h5 -e 0 --volume 0 --max-points 50000
+    # format 3: edep-sim step file + JAXTPC step_deposit
+    python3 viewer/export_gif.py edepsim_step.h5 --step-deposit sim_step_deposit_X.h5 -e 0
 """
 
 import argparse
@@ -168,6 +170,46 @@ def _find_entry(f, idx):
         if k in f:
             return k
     raise KeyError(f'no entry {idx} in {f.filename}')
+
+
+def _is_edepsim_step(path):
+    """True for an edep-sim step file (format 3 input; no per-volume groups)."""
+    with h5py.File(path, 'r') as f:
+        return 'schema' in f and f['schema'].attrs.get('role') in ('step', b'step')
+
+
+def load_step3_data(step_path, event_idx, step_deposit_path=None):
+    """Format 3: steps from the edep-sim step file (positions in mm, de,
+    track_id = mctruth particle row). With the JAXTPC step_deposit file, the
+    steps of each volume (its step_index rows) and event_idx is its entry;
+    without it, every step of step-file entry event_idx as one volume."""
+    def zeros(n):
+        return np.zeros(n, dtype=np.int32)
+
+    def vol(step, rows):
+        n = len(rows)
+        return {'positions_mm': step['positions'][rows], 'de': step['de'][rows],
+                'track_ids': step['track_id'][rows].astype(np.int32),
+                'pdg': zeros(n), 'ancestor_ids': zeros(n),
+                'interaction_ids': zeros(n), 'n': n}
+
+    if step_deposit_path is None:
+        with h5py.File(step_path, 'r') as f:
+            e = f[_find_entry(f, event_idx)]
+            step = {k: e[k][()] for k in ('positions', 'de', 'track_id')}
+        return [vol(step, np.arange(len(step['de'])))]
+    with h5py.File(step_deposit_path, 'r') as fd:
+        e = fd[_find_entry(fd, event_idx)]
+        src = int(e.attrs.get('source_event_idx', event_idx))
+        rows = []
+        for v in range(int(e.attrs.get('n_volumes', 0))):
+            g = e.get(f'volume_{v}')
+            rows.append(None if g is None else
+                        np.cumsum(g['step_index'][()].astype(np.int64)))
+    with h5py.File(step_path, 'r') as f:
+        e = f[_find_entry(f, src)]
+        step = {k: e[k][()] for k in ('positions', 'de', 'track_id')}
+    return [None if r is None or len(r) == 0 else vol(step, r) for r in rows]
 
 
 def load_step_data(step_path, event_idx, labl_path=None):
@@ -451,7 +493,8 @@ def make_gif(data, output, fps=30, duration=12.0, rotations=1, dpi=200,
 def main():
     parser = argparse.ArgumentParser(
         description='Generate rotating 3D GIF of JAXTPC energy deposits')
-    parser.add_argument('step_file', help='Path to *_step_*.h5 file')
+    parser.add_argument('step_file', help='Path to *_step_*.h5 file (JAXTPC), or '
+                        'the edep-sim step file of format 3 output')
     parser.add_argument('--event', '-e', type=int, default=0,
                         help='Event index (default: 0)')
     parser.add_argument('--volume', '-v', type=int, default=None,
@@ -480,23 +523,35 @@ def main():
                         help='Path to *_labl_*.h5 (auto-detected next to '
                              'step by default; categorical color modes are '
                              'skipped if labl is unavailable).')
+    parser.add_argument('--step-deposit', default=None,
+                        help='Format 3: the JAXTPC *_step_deposit_*.h5 made from '
+                             'step_file; selects the steps of each volume (and '
+                             '--event is its entry). Without it all steps of '
+                             'the event are drawn as one volume.')
     args = parser.parse_args()
 
     if not os.path.isfile(args.step_file):
         sys.exit(f"Error: {args.step_file} not found")
 
     print(f"Loading {args.step_file} event {args.event}...")
-    volumes, has_labl = load_step_data(args.step_file, args.event,
-                                       labl_path=args.labl)
-    if not has_labl:
-        print("  Note: no labl file found — only the dE color mode will render.")
+    if _is_edepsim_step(args.step_file):
+        # Format 3: track ids are in the step file; no pdg/ancestor/interaction.
+        volumes = load_step3_data(args.step_file, args.event, args.step_deposit)
+        if args.step_deposit is None and args.volume is not None:
+            sys.exit("Error: --volume needs --step-deposit for an edep-sim step file")
+        color_modes = COLOR_MODES[:2]
+    else:
+        volumes, has_labl = load_step_data(args.step_file, args.event,
+                                           labl_path=args.labl)
+        if not has_labl:
+            print("  Note: no labl file found — only the dE color mode will render.")
+        color_modes = COLOR_MODES if has_labl else [COLOR_MODES[0]]
     data = merge_volumes(volumes, args.volume)
     n_orig = len(data['de'])
     data = subsample(data, args.max_points)
     if len(data['de']) < n_orig:
         print(f"  Subsampled {n_orig:,} → {len(data['de']):,} points")
 
-    color_modes = COLOR_MODES if has_labl else [COLOR_MODES[0]]
     make_gif(data, args.output, fps=args.fps, duration=args.duration,
              rotations=args.rotations, dpi=args.dpi, size=tuple(args.size),
              emph_pow=args.emph_pow, emph_amt=args.emph_amt,
