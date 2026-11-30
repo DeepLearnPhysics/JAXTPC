@@ -380,6 +380,38 @@ group indirection in `hits/`.
 
 ---
 
+## Format 3 (step file input)
+
+With an edep-sim step file as input, the batch writes `sensor`, `hits` and
+`step_deposit` files. `config` has the same settings in each, with
+`format_version = 3`, the thresholds, the detector YAML and what is needed to
+recompute charge and photons from the steps. An event is one `entry_{NNNNNN}`
+per file; all datasets are one chunk.
+
+**Groups.** The simulation defines them per volume: up to `--group-size`
+consecutive steps of one track, a new group where two steps are more than
+`--gap-threshold` mm apart (`tools/loader.py:compute_group_ids`), numbered from 1 in
+each volume. In a volume's rows they are consecutive runs, stored in
+`step_deposit` as `group_runs`; `hits` and labels use the same ids.
+
+**Noise.** Each event's noise key is `fold_in(PRNGKey(--seed), event_id)`, so it
+does not depend on the order events are read or on how jobs are merged.
+
+| File | Per volume (and plane) | |
+|---|---|---|
+| sensor | as format 2 | pixel `values` are `int32` |
+| hits | `group_ids`, `group_sizes` | cells of group i are consecutive |
+| | `group_center_<axis>`, `offset_<axis>` | cell = center of its group + offset |
+| | `charge` (int32) | times its `scale_factor` (`hits_threshold` / 16), units in `units` |
+| step_deposit | `step_index` (uint32) | step-file row of each deposit, as differences (cumsum); the steps inside the volume, in step-file order |
+| | `charge`, `photons` (float32) | electrons after recombination (before drift), scintillation photons |
+| | `group_runs` (uint16) | group g is run g-1 of consecutive rows |
+| | `in_window` (uint8) | bit p set when the deposit's charge reaches plane p inside the readout window |
+
+Steps outside every volume are not in `step_deposit`. Axes are `wire`, `time` or
+`py`, `pz`, `time`. Read with `load_step3`, `load_step_deposit`, `load_hits3` and
+`charge_and_photons` of `production/load.py`.
+
 ## See also
 
 - [Capacities & overflow](../concepts/capacities.md) — the array budgets these
