@@ -229,6 +229,27 @@ def compute_plane_physics(vol_int, sim_params, vol_geom, plane_idx,
 # Per-chunk response computation (shared by dense and bucketed paths)
 # ============================================================================
 
+def prepare_plane_deposits(charges, tick_us, closest_wire_idx, closest_wire_dist, attenuation,
+                           cfg, vol_geom, plane_idx):
+    """Per-deposit response inputs on one wire plane: (wire_idx, wire_offsets, time_idx,
+    time_offsets, intensities), each (N,). Shared by compute_chunk_response and the
+    factorised forward (DetectorSimulator.forward_segments_local).
+
+    valid_hit is always True: charges are already zeroed for invalid deposits in
+    compute_volume_physics; prepare_deposit_for_response's wire bounds check still runs.
+    """
+    return jax.vmap(
+        prepare_deposit_for_response,
+        in_axes=(0, 0, 0, 0, 0, None, None, None, None)
+    )(
+        charges, tick_us, closest_wire_idx, closest_wire_dist, attenuation,
+        True,
+        vol_geom.wire_spacings_cm[plane_idx],
+        cfg.time_step_us,
+        vol_geom.num_wires[plane_idx],
+    )
+
+
 def compute_chunk_response(plane_int, response_fn, start, chunk_size,
                            cfg, vol_geom, plane_idx):
     """Slice one chunk, prepare deposits, compute response contributions.
@@ -271,20 +292,8 @@ def compute_chunk_response(plane_int, response_fn, start, chunk_size,
     b_pos_cm     = jax.lax.dynamic_slice(plane_int.positions_cm, (start, 0), (chunk_size, 3))
     b_drift_dist = jax.lax.dynamic_slice(plane_int.drift_distance_cm, (start,), (chunk_size,))
 
-    # Prepare deposit data (vmapped scalar function)
-    # Pass valid_hit=True always — charges already zeroed for invalid deposits
-    # in compute_volume_physics. The function's wire bounds check still runs.
-    deposit_data = jax.vmap(
-        prepare_deposit_for_response,
-        in_axes=(0, 0, 0, 0, 0, None, None, None, None)
-    )(
-        b_charges, b_tick, b_wire_idx, b_wire_dist, b_atten,
-        True,  # valid_hit — always True (charges handle masking)
-        vol_geom.wire_spacings_cm[plane_idx],
-        cfg.time_step_us,
-        vol_geom.num_wires[plane_idx],
-    )
-    wire_idx, wire_offsets, time_idx, time_offsets, intensities = deposit_data
+    wire_idx, wire_offsets, time_idx, time_offsets, intensities = prepare_plane_deposits(
+        b_charges, b_tick, b_wire_idx, b_wire_dist, b_atten, cfg, vol_geom, plane_idx)
 
     # Response contributions (unified signature, backend-specific)
     contributions = response_fn(b_pos_cm, b_drift_dist, wire_offsets, time_offsets)

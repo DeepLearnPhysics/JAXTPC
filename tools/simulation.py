@@ -11,6 +11,9 @@ Execution paths:
       batching, optional noise/electronics/track_hits/digitization.
     - forward(params, deposits): Differentiable path with remat, gradients
       through SimParams fields (velocity, lifetime, diffusion, recomb).
+    - forward_segments_local / response_patch: the same differentiable wire
+      forward in factorised form (per-deposit response inputs + kernel patch),
+      for Gauss-Newton fitting.
 
 SimParams is a JIT argument — changing physics values does NOT trigger
 recompilation. Volume iteration uses lax.scan (default) or vmap.
@@ -24,7 +27,7 @@ import jax.numpy as jnp
 
 # Config types and factories
 from tools.config import (
-    DepositData, VolumeDeposits,
+    DepositData, VolumeDeposits, PatchMeta,
     create_sim_params, create_sim_config,
     create_deposit_data, pad_deposit_data,
 )
@@ -85,6 +88,10 @@ class DetectorSimulator:
     All volumes share identical structural geometry (validated at init).
     Deposits arrive in local coordinates (anode at x=0, yz centered).
     Volume iteration via lax.scan (default) or vmap.
+
+    ``segment_mask_margin_cm`` (>= 0; forward_segments / forward_segments_local only; > 0 needs a
+    single-volume detector): keep deposits up to this far outside the volume's x range; a
+    deposit past the anode is rendered at the anode (x_local clamped to 0).
     """
 
     def __init__(
@@ -113,6 +120,7 @@ class DetectorSimulator:
         iterate_mode='scan',
         group_size=5,
         gap_threshold_mm=5.0,
+        segment_mask_margin_cm=0.0,
     ):
         print("--- Creating DetectorSimulator ---")
 
@@ -231,6 +239,14 @@ class DetectorSimulator:
         sce_maps = self._load_sce(include_electric_dist, electric_dist_path)
         self._include_sce = sce_maps is not None
         self._default_sim_params = self._default_sim_params._replace(sce_models=sce_maps)
+
+        self.segment_mask_margin_cm = float(segment_mask_margin_cm)
+        if not self.segment_mask_margin_cm >= 0:
+            raise ValueError(f"segment_mask_margin_cm must be >= 0, got {segment_mask_margin_cm}")
+        if self.segment_mask_margin_cm > 0 and cfg.n_volumes > 1:
+            raise ValueError(
+                f"segment_mask_margin_cm > 0 needs a single-volume detector (got {cfg.n_volumes} "
+                f"volumes): a widened mask would put deposits near a shared boundary in two volumes")
 
         # Volume iteration mode
         self._iterate = scan_over if iterate_mode == 'scan' else vmap_over
@@ -541,7 +557,7 @@ class DetectorSimulator:
                    electronics_fn, noise_fn, digitize_fn, track_hits_fn):
         """Build all JIT-compiled calculators using scan/vmap."""
         from tools.physics import (
-            compute_volume_physics, compute_plane_physics,
+            compute_volume_physics, compute_plane_physics, prepare_plane_deposits,
             compute_plane_signal, compute_plane_signal_bucketed,
             compute_bucket_maps,
             compute_pixel_physics,
@@ -740,6 +756,36 @@ class DetectorSimulator:
                 return iterate(fn, (stacked_deps, _sce_volumes(params)))
 
             self._forward_diff = _forward_diff
+
+            # Factorised forward (forward_segments_local): _forward_diff's per-deposit response
+            # inputs, before the response and the accumulation.
+            def local_one_volume(vol_deps, vol_sce, sim_params):
+                sce_fn = sce_factory(sim_params.sce_models, vol_sce)
+                vol_int = compute_volume_physics(
+                    vol_deps, sim_params, vol_geom, sce_fn, _recomb_fn)
+                readout_window_us = cfg.num_time_steps * cfg.time_step_us
+                out = []
+                for plane_idx in range(vol_geom.n_planes):
+                    pi = compute_plane_physics(
+                        vol_int, sim_params, vol_geom, plane_idx,
+                        cfg.pre_window_us, readout_window_us)
+                    w_i, w_off, t_i, t_off, inten = prepare_plane_deposits(
+                        pi.charges, pi.tick_us, pi.closest_wire_idx, pi.closest_wire_dist,
+                        pi.attenuation, cfg, vol_geom, plane_idx)
+                    out.append((w_i, t_i, pi.drift_distance_cm, w_off, t_off, inten))
+                return tuple(out)
+
+            def _forward_local(params, stacked_deps):
+                fn = lambda deps, sce: local_one_volume(deps, sce, params)
+                return iterate(fn, (stacked_deps, _sce_volumes(params)))
+
+            self._forward_local = _forward_local
+            self._build_response_fn_diff = _build_response_fn_diff
+            self._patch_meta = tuple(
+                PatchMeta(kernels[_PLANE_LABELS[p]].num_wires, kernels[_PLANE_LABELS[p]].kernel_height,
+                          kernels[_PLANE_LABELS[p]].wire_zero_bin, kernels[_PLANE_LABELS[p]].time_zero_bin,
+                          int(vol_geom.num_wires[p]), int(cfg.num_time_steps))
+                for _ in range(n_volumes) for p in range(vol_geom.n_planes))
 
     # =====================================================================
     # PUBLIC API
@@ -1030,12 +1076,8 @@ class DetectorSimulator:
             for v in range(cfg.n_volumes)
             for p in range(cfg.volumes[v].n_planes))
 
-    def forward_segments(self, params, positions_mm, de, dx):
-        """Lightweight differentiable forward for segment-like data.
-
-        Positions are in GLOBAL coordinates — transformed to local per volume
-        internally. Can be called inside jax.grad.
-        """
+    def _segments_to_stacked(self, positions_mm, de, dx):
+        """Stacked per-volume deposits from global segment data (forward_segments*)."""
         cfg = self._sim_config
         total_pad = cfg.total_pad
         N = positions_mm.shape[0]
@@ -1058,11 +1100,14 @@ class DetectorSimulator:
         for vol_idx in range(cfg.n_volumes):
             vol = cfg.volumes[vol_idx]
             x_min, x_max = vol.ranges_cm[0]
-            vol_mask = jax.lax.stop_gradient((x_cm >= x_min) & (x_cm < x_max))
+            m = self.segment_mask_margin_cm
+            vol_mask = jax.lax.stop_gradient((x_cm >= x_min - m) & (x_cm < x_max + m))
             masked_de = padded_de * vol_mask
 
             # Transform to local coordinates
             x_local = vol.drift_direction * (vol.x_anode_cm * 10.0 - padded_pos[:, 0])
+            if m > 0:      # kept past the anode: render at the anode, not mirrored (|x - plane|)
+                x_local = jnp.maximum(x_local, 0.0)
             y_local = padded_pos[:, 1] - vol.yz_center_cm[0] * 10.0
             z_local = padded_pos[:, 2] - vol.yz_center_cm[1] * 10.0
             local_pos = jnp.stack([x_local, y_local, z_local], axis=1)
@@ -1085,7 +1130,16 @@ class DetectorSimulator:
                 n_actual=total_pad,
             ))
 
-        stacked_deps = jax.tree.map(lambda *xs: jnp.stack(xs), *volumes)
+        return jax.tree.map(lambda *xs: jnp.stack(xs), *volumes)
+
+    def forward_segments(self, params, positions_mm, de, dx):
+        """Lightweight differentiable forward for segment-like data.
+
+        Positions are in GLOBAL coordinates — transformed to local per volume
+        internally. Can be called inside jax.grad.
+        """
+        cfg = self._sim_config
+        stacked_deps = self._segments_to_stacked(positions_mm, de, dx)
         self._check_sce_params(params)
         all_signals = self._forward_diff(params, stacked_deps)
         # all_signals is a tuple of (n_volumes, num_wires_plane, T) per plane
@@ -1093,3 +1147,39 @@ class DetectorSimulator:
             all_signals[p][v]
             for v in range(cfg.n_volumes)
             for p in range(cfg.volumes[v].n_planes))
+
+    def forward_segments_local(self, params, positions_mm, de, dx):
+        """forward_segments in factorised form (differentiable): same inputs; returns, per
+        (volume, plane) in forward_segments' order, the per-deposit response inputs
+        (wire_idx, time_idx, drift_cm, wire_off, time_off, intensity), each (n_segments,).
+        Signal k == tools.wires.accumulate_response_signals(wire_idx, time_idx, intensity,
+        response_patch(params, k, drift_cm, wire_off, time_off), *patch_meta[k] reordered as
+        (num_wires, num_time, kW, kH, wire_zero_bin, time_zero_bin)).
+        The segment forwards carry no track angles (theta = phi = 0), so EMB is refused."""
+        self._require_factorised('forward_segments_local')
+        if self.recomb_model == 'emb':
+            raise ValueError("forward_segments_local: the segment forwards set theta = phi = 0, which "
+                             "EMB's angular term would misread; use recombination_model='modified_box'")
+        cfg = self._sim_config
+        self._check_sce_params(params)
+        out = self._forward_local(params, self._segments_to_stacked(positions_mm, de, dx))
+        return tuple(tuple(x[v] for x in out[p])
+                     for v in range(cfg.n_volumes) for p in range(cfg.volumes[v].n_planes))
+
+    def response_patch(self, params, k, drift_cm, wire_off, time_off):
+        """Unit-intensity response patches (N, kW, kH) for output k of forward_segments_local
+        (differentiable in all arguments, incl. params' diffusion)."""
+        self._require_factorised('response_patch')
+        planes = self._sim_config.plane_names[0]
+        return self._build_response_fn_diff(params, planes[k % len(planes)])(None, drift_cm, wire_off, time_off)
+
+    @property
+    def patch_meta(self):
+        """Per output k of forward_segments_local, a PatchMeta: where its patches land."""
+        self._require_factorised('patch_meta')
+        return self._patch_meta
+
+    def _require_factorised(self, name):
+        if self.n_segments is None:
+            raise ValueError(f"{name} needs a simulator built with differentiable=True and "
+                             f"n_segments=N")
