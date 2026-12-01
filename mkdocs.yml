@@ -115,6 +115,7 @@ nav:
       - Losses: differentiable/losses.md
       - Particle generation: differentiable/particle-generation.md
       - Optimization: differentiable/optimization.md
+      - Gauss-Newton hooks: differentiable/gauss-newton.md
     - Truth & track hits: truth/track-hits.md
   - Reference:
     - Glossary: reference/glossary.md
