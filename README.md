@@ -21,7 +21,7 @@ JAXTPC/
 │   ├── noise.py                  # Intrinsic noise generation (MicroBooNE model)
 │   ├── track_hits.py             # Group-based track labeling + Q_s fractions
 │   ├── efield_distortions.py     # Space charge effects (SCE maps, trilinear interpolation)
-│   ├── loader.py                 # HDF5 I/O, volume splitting, local coord transform
+│   ├── loader.py                 # Step file input, volume splitting, local coord transform
 │   ├── output.py                 # Format conversion (dense ↔ sparse ↔ bucketed)
 │   ├── visualization.py          # Wire signal / track label / diffused charge plotting
 │   ├── particle_generator.py     # Differentiable muon track generation
@@ -31,13 +31,11 @@ JAXTPC/
 │   ├── utils.py                  # SCE map HDF5 I/O
 │   └── responses/                # Pre-computed wire response kernels (U/V/Y NPZ)
 ├── production/                   # Batch production pipeline
-│   ├── run_batch.py              # Batch simulation with threaded save workers
-│   ├── save.py                   # HDF5 writers (sensor/step/hits, delta + CSR encoding)
+│   ├── run_batch.py              # Step files → sensor, hits, step_deposit (threaded save)
+│   ├── save.py                   # HDF5 writers (config, sensor, hits, step_deposit)
 │   ├── load.py                   # HDF5 readers + minimal viz config builder
-│   ├── make_labl.py              # Per-track label writer (labl files)
-│   ├── view_production.ipynb     # Visualize production output
-│   ├── README.md                 # Pipeline docs, CLI flags, output schema
-│   └── RUN_PRODUCTION.md         # End-to-end production run guide
+│   ├── entries.py                # Entry naming + event identity attributes
+│   └── README.md                 # Pipeline overview
 ├── profiler/                     # Production parameter optimization
 │   ├── setup_production.py       # Auto-tune total_pad, chunks, max_keys
 │   ├── find_optimal_pad.py       # Scan data for max deposits per volume
@@ -125,7 +123,7 @@ simulator = DetectorSimulator(
 )
 
 # Load event (deposits are automatically transformed to local coordinates)
-deposits = load_event('data.h5', simulator.config, event_idx=0)
+deposits = load_event('step.h5', simulator.config, event_idx=0)   # edep-sim step file
 
 # Run simulation
 response_signals, track_hits_raw, deposits = simulator.process_event(
@@ -135,18 +133,19 @@ response_signals, track_hits_raw, deposits = simulator.process_event(
 sparse = simulator.to_sparse(response_signals, threshold_enc=1200)
 
 # Finalize track labels
-track_hits = simulator.finalize_track_hits(track_hits_raw)
+track_hits = simulator.finalize_track_hits(track_hits_raw, deposits.group_to_track)
 ```
 
 ### Production batch
 
 ```bash
-python3 production/run_batch.py --data events.h5 --events 1000 --bucketed --workers 2
-python3 production/run_batch.py --data events.h5 --config config/dune_ndlar_config.yaml \
-    --total-pad 70000 --response-chunk 10000 --bucketed
+python3 production/run_batch.py --data step.h5 --merge-output run0 \
+    --config config/cubic_wireplane_config.yaml \
+    --production-config config/production_cubic_wireplane_config.yaml --workers 2
 ```
 
-See `production/README.md` for pipeline details, CLI flags, and output schema.
+See `docs/production/batch.md` for the driver and its flags, and
+`docs/production/data-formats.md` for the output schema.
 
 ### Differentiable path
 

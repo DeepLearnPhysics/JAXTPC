@@ -123,6 +123,7 @@ pixel volumes.
 
 !!! note "Pixel skips the whole chain"
     For pixel readout, electronics, noise, and digitize are all no-ops: the pixel
-    kernel bakes in chip gain (ADC per drift-electron), so pixel signal and hits
-    are already in ADC after the single response pass. See
+    kernel is the induced current per drift electron, so pixel signal and hits
+    are the mean induced current per tick (electron/µs) after the single
+    response pass. See
     [wire vs pixel](../detector/wire-vs-pixel.md).

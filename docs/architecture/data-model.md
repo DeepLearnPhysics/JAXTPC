@@ -9,7 +9,7 @@ physics module in isolation.
 
 !!! note "Where each type is created"
     - `DepositData` / `VolumeDeposits` — host, in `loader.build_deposit_data`
-      (via `load_event`).
+      (via `load_event` / `StepFile.load` on an edep-sim step file).
     - `VolumeIntermediates` — traced, in `physics.compute_volume_physics`.
     - `PlaneIntermediates` / `PixelIntermediates` — traced, in
       `physics.compute_plane_physics` / `physics.compute_pixel_physics`.
@@ -166,5 +166,5 @@ after the traced body during the unstack; see
 
 !!! note "Units of the values"
     Wire `values` are **ENC** before digitization and **ADC** after; pixel
-    `values` are **ADC** (chip gain is baked into the kernel). This wire/pixel
+    `values` are the mean induced current per tick, **electron/µs**. This wire/pixel
     split is intentional — see [units](../physics/units.md).

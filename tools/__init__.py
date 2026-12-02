@@ -8,7 +8,7 @@ Main entry points:
 - DetectorSimulator: Main simulation class
   - process_event(): Production path (fori_loop batching, post-processing)
   - forward(): Differentiable path (gradients through SimParams)
-- load_particle_step_data: Load HDF5 particle step data
+- load_event / StepFile: Read edep-sim step files into DepositData
 - generate_noise / add_noise: Standalone noise generation (accepts SimConfig)
 """
 
@@ -40,7 +40,7 @@ from tools.config import (
 )
 
 from tools.geometry import generate_detector
-from tools.loader import load_particle_step_data, build_deposit_data, load_event
+from tools.loader import StepFile, build_deposit_data, load_event
 from tools.simulation import DetectorSimulator
 from tools.recombination import RECOMB_MODELS, compute_quanta, XI_FN
 from tools.particle_generator import (
@@ -66,7 +66,7 @@ __all__ = [
     # Recombination
     'RECOMB_MODELS', 'compute_quanta', 'XI_FN',
     # Entry points
-    'generate_detector', 'load_particle_step_data', 'build_deposit_data',
+    'generate_detector', 'StepFile', 'build_deposit_data',
     'load_event', 'get_volume_deposits', 'DetectorSimulator',
     # Factories
     'create_sim_params', 'create_sim_config', 'create_deposit_data',

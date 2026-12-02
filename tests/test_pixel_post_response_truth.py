@@ -133,15 +133,14 @@ class TestTrackHits:
         th = simulation_result["track_hits_raw"]
         assert len(th) > 0
 
-    def test_track_hits_have_group_to_track(self, simulation_result):
-        th = simulation_result["track_hits_raw"]
-        assert "group_to_track" in th
+    def test_cell_entries_in_ascending_gid(self, simulation_result, cell_gids_ascending):
+        """Box path, pixel: a cell's entries come in ascending group id."""
+        for raw in simulation_result["track_hits_raw"].values():
+            cell_gids_ascending(raw)
 
     def test_track_hits_count_positive(self, simulation_result):
         th = simulation_result["track_hits_raw"]
         for key, raw in th.items():
-            if not isinstance(key, tuple):
-                continue
             count = int(raw[4])
             assert count > 0, f"{key}: zero track hits"
 
@@ -149,9 +148,8 @@ class TestTrackHits:
         sim = simulation_result["simulator"]
         th_raw = simulation_result["track_hits_raw"]
 
-        # Copy since finalize_track_hits pops 'group_to_track'
-        th_copy = dict(th_raw)
-        result = sim.finalize_track_hits(th_copy)
+        result = sim.finalize_track_hits(
+            th_raw, simulation_result["deposits"].group_to_track)
 
         for key, labeled in result.items():
             assert "labeled_hits" in labeled
@@ -170,8 +168,6 @@ class TestSignalTruthConsistency:
         num_pz = cfg.volumes[0].pixel_shape[1]
 
         for key, raw in track_hits_raw.items():
-            if not isinstance(key, tuple):
-                continue
             v, p = key
             state_sk, state_tk, state_gk, state_ch, state_count, _ = raw
             count = int(state_count)
@@ -237,8 +233,6 @@ class TestNegativeValues:
         """Per-group entries should include negative response contributions."""
         th = simulation_result["track_hits_raw"]
         for key, raw in th.items():
-            if not isinstance(key, tuple):
-                continue
             ch = np.asarray(raw[3][:int(raw[4])])
             n_neg = np.sum(ch < 0)
             assert n_neg > 0, f"{key}: no negative truth entries"

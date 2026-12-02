@@ -13,7 +13,7 @@ import numpy as np
 import h5py
 from collections import namedtuple
 
-from production.entries import entry_keys, find_entry  # noqa: F401 (re-exported)
+from production.entries import entry_key, entry_keys  # noqa: F401 (re-exported)
 
 # Register blosc/zstd/lz4 HDF5 filters so output written with run_batch
 # --codec (default blosc-zstd) is transparently readable. No-op if absent.
@@ -140,7 +140,7 @@ def load_event_sensor(sensor_path, event_idx, as_sparse=False):
         n_vol = num_wires_arr.shape[0]
         n_planes = num_wires_arr.shape[1]
 
-        evt = f[find_entry(f, event_idx)]
+        evt = f[entry_key(event_idx)]
         event_attrs = dict(evt.attrs)
 
         dense_signals = {}
@@ -274,7 +274,7 @@ def load_event_step(step_path, event_idx):
         t0_us (N,), charge (N,), photons (N,), n_actual (int).
     """
     with h5py.File(step_path, 'r') as f:
-        evt = f[find_entry(f, event_idx)]
+        evt = f[entry_key(event_idx)]
         n_volumes = int(evt.attrs.get('n_volumes', 2))
 
         volumes = []
@@ -402,7 +402,7 @@ def load_event_hits(hits_path, event_idx, num_time_steps=None,
     ----------
     hits_path : str
     event_idx : int
-        Entry index within the file (entry_NNNNNN; event_NNN in format-1 files).
+        Entry index within the file (entry_NNNNNN).
     num_time_steps : int, optional
         If ``None``, read from hits ``/config`` attrs.
     n_volumes : int, optional
@@ -431,7 +431,7 @@ def load_event_hits(hits_path, event_idx, num_time_steps=None,
             num_time_steps = int(f['config'].attrs['num_time_steps'])
         if n_volumes is None:
             n_volumes = int(f['config'].attrs['n_volumes'])
-        evt = f[find_entry(f, event_idx)]
+        evt = f[entry_key(event_idx)]
         nw_arr = f['config']['num_wires'][:]
 
         g2t_per_vol = []
@@ -523,7 +523,7 @@ def load_correspondence(hits_path, event_idx, v, num_time_steps=None):
     ----------
     hits_path : str
     event_idx : int
-        Entry index within the file (entry_NNNNNN; event_NNN in format-1 files).
+        Entry index within the file (entry_NNNNNN).
     v : int
         Volume index.
     num_time_steps : int, optional
@@ -541,7 +541,7 @@ def load_correspondence(hits_path, event_idx, v, num_time_steps=None):
     with h5py.File(hits_path, 'r') as f:
         if num_time_steps is None:
             num_time_steps = int(f['config'].attrs['num_time_steps'])
-        evt = f[find_entry(f, event_idx)]
+        evt = f[entry_key(event_idx)]
         vg_key = f'volume_{v}'
         if vg_key not in evt:
             return None
@@ -590,14 +590,14 @@ def deposit_charge_per_plane(corr, plane_label):
 
 
 # =============================================================================
-# Format 3 (step / step_deposit / hits / label; see production/stepfile.py)
+# Format 3 (step / step_deposit / hits; see docs/production/data-formats.md)
 # =============================================================================
 
 def load_step3(step_path, event_idx):
     """Steps of one event (positions_mm float32, t, de, dx, theta, phi, p, track_id)."""
-    from production import stepfile
-    with h5py.File(step_path, 'r') as f:
-        return stepfile.read_step(f, event_idx)
+    from tools.loader import StepFile
+    with StepFile(step_path) as sf:
+        return sf.read(event_idx)
 
 
 def load_step_deposit(path, entry):

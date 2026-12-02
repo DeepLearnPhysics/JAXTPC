@@ -122,7 +122,7 @@ environment variable:
 JAX_PLATFORM_NAME=cpu python3 -m pytest tests/ -v -m "not slow"
 
 # Default (GPU) production run:
-python3 production/run_batch.py --data events.h5 --events 100
+python3 production/run_batch.py --data step.h5 --merge-output run0 --events 100
 ```
 
 - **Running on CPU unexpectedly / very slow?** JAX fell back to CPU — check your

@@ -5,12 +5,16 @@ import h5py
 import numpy as np
 import pytest
 
-from production import stepfile
 from production.load import load_hits3, load_step3, load_step_deposit
-from production.save import encode_hits, save_event_hits3, save_event_step_deposit, select_hits3
-from tools.loader import compute_group_ids
+from production.save import (encode_hits, group_runs, save_event_hits,
+                             save_event_step_deposit, select_hits)
+from tools.loader import StepFile, build_deposit_data, compute_group_ids
 
 RANGES = (((-20., 0.), (-20., 20.), (-20., 20.)), ((0., 20.), (-20., 20.), (-20., 20.)))
+SIM_CFG = SimpleNamespace(n_volumes=2, total_pad=16, volumes=tuple(
+    SimpleNamespace(ranges_cm=r, x_anode_cm=r[0][1] if d > 0 else r[0][0],
+                    yz_center_cm=(0.0, 0.0), drift_direction=d)
+    for r, d in zip(RANGES, (-1, 1))))
 
 
 def write_step(path, pos, track):
@@ -21,6 +25,7 @@ def write_step(path, pos, track):
         for c, t in (('t', 'f4'), ('de', 'f4'), ('dx', 'f2'), ('theta', 'f2'), ('phi', 'f2'), ('p', 'f4')):
             g[c] = np.full(len(pos), 0.25, t)
         g['track_id'] = np.asarray(track, 'i4')
+        f['event/geant4'] = np.zeros(1)
 
 
 def test_step_roundtrip_and_volumes(tmp_path):
@@ -29,20 +34,31 @@ def test_step_roundtrip_and_volumes(tmp_path):
     pos = np.stack([x, x * 0 + 1., x * 0 + 2.], 1)
     p = str(tmp_path / 's.h5')
     write_step(p, pos, [0] * 5 + [3] * 2)
-    assert stepfile.is_step_file(p)
     s = load_step3(p, 0)
     assert s['positions_mm'].dtype == np.float32
+    with StepFile(p) as sf:
+        assert sf.n_events == 1
+        dep_sf = sf.load(0, SIM_CFG)
+    with h5py.File(str(tmp_path / 'other.h5'), 'w') as f:
+        f['x'] = 1
+    with pytest.raises(ValueError, match='not an edep-sim step file'):
+        StepFile(str(tmp_path / 'other.h5'))
     assert np.array_equal(s['positions_mm'], pos.astype(np.float32))
-    assert stepfile.volume_of(s['positions_mm'], RANGES).tolist() == [0, 0, 0, 1, 0, 1, 1]
+    dep = build_deposit_data(s['positions_mm'], s['de'], s['dx'], SIM_CFG,
+                             track_ids=s['track_id'])
+    assert [i.tolist() for i in dep.original_indices] == [[0, 1, 2, 4], [3, 5, 6]]
+    assert [i.tolist() for i in dep_sf.original_indices] == [[0, 1, 2, 4], [3, 5, 6]]
 
 
 @pytest.mark.parametrize('side', [-1, 1])
 def test_boundary_side(side):
+    # steps at x just either side of the volume boundary x = 0 (mm, float32)
     x = side * np.array([1e-7, 1e-4, 0.004999, 0.005, 0.00999, 0.01], np.float32)
     if side > 0:
         x = np.r_[np.float32(0.0), x]
-    assert (stepfile.volume_of(np.stack([x, x * 0, x * 0], 1), RANGES)
-            == (0 if side < 0 else 1)).all()
+    pos = np.stack([x, x * 0, x * 0], 1)
+    dep = build_deposit_data(pos, np.ones(len(x)), np.ones(len(x)), SIM_CFG)
+    assert dep.volumes[0 if side < 0 else 1].n_actual == len(x)
 
 
 def test_groups_are_runs_per_volume():
@@ -52,17 +68,12 @@ def test_groups_are_runs_per_volume():
     tid = np.sort(rng.integers(0, 30, 400)).astype(np.int32)
     pos = np.cumsum(rng.normal(0, 1.5, (400, 3)), 0)
     gid, g2t, n = compute_group_ids(pos, tid, np.ones(400, bool), 5, 3.0)
-    runs = stepfile.group_runs(gid)
+    runs = group_runs(gid)
     assert runs.sum() == 400 and len(runs) == n - 1 and runs.max() <= 5
     assert np.array_equal(np.repeat(np.arange(1, n), runs), gid)
     assert np.array_equal(g2t[1:], tid[np.r_[0, np.cumsum(runs)[:-1]]])
     with pytest.raises(RuntimeError):
-        stepfile.group_runs(np.array([1, 2, 1]))
-
-
-def deposits(n_groups):
-    vol = SimpleNamespace(n_actual=4, group_ids=np.array([1, 1, 2, 3]))
-    return SimpleNamespace(volumes=(vol,), group_to_track=(np.r_[0, np.arange(10, 10 + n_groups)],))
+        group_runs(np.array([1, 2, 1]))
 
 
 @pytest.mark.parametrize('readout', ['wire', 'pixel'])
@@ -76,11 +87,11 @@ def test_hits_roundtrip(tmp_path, readout):
     enc = encode_hits(gid, co, q, T / 16)
     assert enc['offset_time'].dtype == np.int16
     cfg = SimpleNamespace(plane_names=((('U',) if readout == 'wire' else ('Pixel',)),),
-                          volumes=(SimpleNamespace(readout_type=readout),))
+                          volumes=(SimpleNamespace(readout_type=readout),), n_volumes=1)
     p = str(tmp_path / 'h.h5')
     with h5py.File(p, 'w') as f:
-        save_event_hits3(f, 'entry_000000', {(0, 0): enc}, deposits(3), 0, T, cfg, event_id=7,
-                         attrs={'job_id': 0, 'job_event': 7})
+        save_event_hits(f, 'entry_000000', {(0, 0): enc}, 0, T / 16, cfg, 7,
+                        {'job_id': 0, 'job_event': 7})
     got = load_hits3(p, 'entry_000000')[(0, cfg.plane_names[0][0])]
     o = np.argsort(gid, kind='stable')
     assert np.array_equal(got['group'], gid[o])
@@ -114,7 +125,7 @@ def test_select_pixel_rule():
     py, pz, t = rng.integers(0, 6, n), rng.integers(0, 5, n), rng.integers(0, 30, n)
     gid = rng.integers(1, 300, n)
     q = rng.normal(0, 8, n).astype(np.float32)          # bipolar, many below t2
-    g, co, qq = select_hits3(raw_tuple(py, pz, t, gid, q), PIX, NT, 20.0, 10.0)
+    g, co, qq = select_hits(raw_tuple(py, pz, t, gid, q), PIX, NT, 20.0, 10.0)
     cell = (co['py'] * NPZ + co['pz']) * NT + co['time']
     allcell = (py * NPZ + pz) * NT + t
     u, inv = np.unique(allcell, return_inverse=True)
@@ -136,16 +147,16 @@ def test_select_pixel_negative_and_ties():
     py, pz, t = [1, 1, 1, 1, 3, 2], [2, 2, 2, 2, 0, 0], [7, 7, 7, 7, 4, 4]
     gid = [2, 5, 9, 4, 1, 3]
     q = [-6.0, 6.0, 6.0, 3.0, 25.0, 4.0]
-    g, co, qq = select_hits3(raw_tuple(py, pz, t, gid, q), PIX, NT, 5.0, 10.0)
+    g, co, qq = select_hits(raw_tuple(py, pz, t, gid, q), PIX, NT, 5.0, 10.0)
     assert g.tolist() == [2, 1] and qq.tolist() == [-6.0, 25.0]
 
 
 def test_select_wire_and_empty():
     w = SimpleNamespace(readout_type='wire')
-    g, co, qq = select_hits3(raw_tuple([0, 0], [3, 4], [1, 2], [1, 2], [30.0, 9.0]),
+    g, co, qq = select_hits(raw_tuple([0, 0], [3, 4], [1, 2], [1, 2], [30.0, 9.0]),
                              w, NT, 20.0, 10.0)
     assert g.tolist() == [1] and co['wire'].tolist() == [3]
-    g, co, qq = select_hits3(raw_tuple([], [], [], [], []), PIX, NT, 20.0, 10.0)
+    g, co, qq = select_hits(raw_tuple([], [], [], [], []), PIX, NT, 20.0, 10.0)
     assert len(g) == 0 and set(co) == {'py', 'pz', 'time'}
 
 
@@ -153,7 +164,7 @@ def test_kept_below_threshold_stores_nonzero():
     # entries have |q| > inter_thresh >= t2/32 (run_batch checks it): never stored as 0
     t2 = 10.0
     q = np.array([t2 / 32 * 1.001, -t2 / 32 * 1.001], np.float32)
-    g, co, qq = select_hits3(raw_tuple([0, 0], [0, 1], [0, 0], [1, 2], q), PIX, NT, 0.3, t2)
+    g, co, qq = select_hits(raw_tuple([0, 0], [0, 1], [0, 0], [1, 2], q), PIX, NT, 0.3, t2)
     assert len(qq) == 2
     assert (encode_hits(g, co, qq, t2 / 16)['charge'] != 0).all()
 
@@ -162,12 +173,12 @@ def test_step_deposit(tmp_path):
     vol = SimpleNamespace(n_actual=4, group_ids=np.array([1, 1, 2, 3, 0, 0]),
                           charge=np.array([1.5, 2, 3, 4, 0, 0], 'f4'),
                           photons=np.array([5, 6, 7, 1e6, 0, 0], 'f4'))
-    dep = SimpleNamespace(volumes=(vol,), original_indices=(np.array([2, 3, 7, 9]),))
-    win = [np.array([7, 3, 0, 1, 0, 0], 'u1')]
+    dep = SimpleNamespace(volumes=(vol,), original_indices=(np.array([2, 3, 7, 9]),),
+                          in_window=(np.array([7, 3, 0, 1, 0, 0], 'u1'),))
     p = str(tmp_path / 'd.h5')
     with h5py.File(p, 'w') as f:
-        save_event_step_deposit(f, 'entry_000000', dep, win, 0, None, event_id=1009,
-                                attrs={'job_id': 1, 'job_event': 9})
+        save_event_step_deposit(f, 'entry_000000', dep, 0, 1009,
+                                {'job_id': 1, 'job_event': 9})
         assert f['entry_000000'].attrs['event_id'] == 1009
     d = load_step_deposit(p, 'entry_000000')[0]
     assert d['step_index'].tolist() == [2, 3, 7, 9]

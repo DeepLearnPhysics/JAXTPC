@@ -24,7 +24,7 @@ JAXTPC/
 │   ├── coherent_noise.py      # Tagged coherent (per-wire-group) noise model
 │   ├── track_hits.py          # Track hit labeling (group-based charge attribution)
 │   ├── efield_distortions.py  # Space charge effects (SCE maps, trilinear interpolation)
-│   ├── loader.py              # HDF5 I/O, volume splitting, group ID assignment, padding
+│   ├── loader.py              # Step file input (StepFile), volume splitting, group ID assignment, padding
 │   ├── output.py              # Output format conversion (dense ↔ sparse ↔ bucketed)
 │   ├── visualization.py       # Multi-plane plotting (dense + sparse, DeadbandNorm)
 │   ├── pixel_visualization.py # Pixel-readout signal visualization (sparse/dense projections)
@@ -34,11 +34,10 @@ JAXTPC/
 │   ├── responses/             # Pre-computed wire response kernels (NPZ per plane type)
 │   └── data/                  # PDG muon dE/dx table
 ├── production/                # Batch processing pipeline
-│   ├── run_batch.py           # CLI batch simulator → structured HDF5 output
-│   ├── save.py                # HDF5 writers (sensor/step/hits with delta + CSR encoding)
+│   ├── run_batch.py           # CLI: edep-sim step files → sensor, hits, step_deposit HDF5
+│   ├── save.py                # HDF5 writers (config, sensor, hits selection + encoding, step_deposit)
 │   ├── load.py                # HDF5 readers + minimal viz config builder
-│   ├── make_labl.py           # Separate writer: per-track labl/ files (stand-in)
-│   └── view_production.ipynb  # Visualize production output (no sim needed)
+│   └── entries.py             # entry naming + event identity attributes
 ├── profiler/                  # Production parameter auto-tuning
 │   ├── setup_production.py    # One-shot pad/maxg/max_keys/chunks/thresholds config
 │   ├── find_optimal_pad.py    # Scan data → total_pad
@@ -47,7 +46,7 @@ JAXTPC/
 │   ├── compare_max_keys.py    # Validate/calibrate estimate vs actual box sim (GPU)
 │   ├── scan_values.py         # CPU-only values + config patch + plots
 │   ├── find_optimal_chunks.py # Two-pass timing → response_chunk, hits_chunk
-│   └── threshold_analysis.py  # Post-sim sweep → threshold_adc, corr_threshold
+│   └── threshold_analysis.py  # Post-sim sweep → threshold_adc, hits_threshold
 ├── tests/                     # Pytest suite (299 tests, CPU-only, synthetic data)
 │   └── conftest.py            # Fixtures: jax_key, minimal_detector_config, ...
 ├── viewer/                    # Interactive 3D/2D HTML viewer + GIF export
@@ -161,20 +160,20 @@ For each event, per volume, per plane:
 
 ### Units convention (wire ≠ pixel, by design)
 
-The wire and pixel paths use *different* unit conventions at the hits stage. This is intentional: wire applies the field response *pre*-electronics so the kernel is dimensionless, while pixel bakes the chip gain into the kernel and skips the digitize step entirely.
+The wire and pixel paths use *different* unit conventions at the hits stage. This is intentional: wire applies the field response *pre*-electronics so the kernel is dimensionless, while the pixel kernel is the current a drift electron induces, so pixel values are mean induced current per tick (electron/µs) and there is no digitize step. Production configs record it as `pixel_units` (`tools/kernels.py:pixel_response_units`).
 
 | Readout | Kernel | Hits stage | Sensor signal | Pipeline |
 |---|---|---|---|---|
 | **Wire** | Dimensionless e-impulse fraction | **ENC** (electrons) | **ADC** (12-bit, post-digitize) | response (ENC) → electronics → noise → digitize → ADC |
-| **Pixel** | ADC per drift-electron (gain baked in) | **ADC** | **ADC** (no separate digitize) | response → done (signal and hits derived from same pass) |
+| **Pixel** | Induced current per drift electron | **electron/µs** | **electron/µs** (int32 in the sensor file; no digitize) | response → done (signal and hits derived from same pass) |
 
 **Threshold units by readout** (the ones that bite — same field name, different meaning):
 
 | Threshold | Wire | Pixel | Where applied |
 |---|---|---|---|
-| `inter_thresh` | ENC | ADC | In JIT: box compaction (`track_hits.py:create_track_hits_fn_for_volume` wire / `create_pixel_track_hits_fn` pixel) and merge per-chunk pruning (`merge_chunk_sensor_hits`) |
-| `corr_threshold` / `hits_threshold` | ENC | ADC | Host, hits encode: format 2 `save.py:encode_correspondence_csr` / `_pixel`; format 3 `save.py:select_hits3` (pixel: gated on the sensor cells, keeps each cell's largest entry; rule in `docs/production/data-formats.md`) |
-| `threshold_adc` | ADC | ADC | Host, `output.py:to_sparse` on sensor only |
+| `inter_thresh` | ENC | electron/µs | In JIT: box compaction (`track_hits.py:create_track_hits_fn_for_volume` wire / `create_pixel_track_hits_fn` pixel) and merge per-chunk pruning (`merge_chunk_sensor_hits`) |
+| `hits_threshold` | ENC | electron/µs | Host, `save.py:select_hits` (pixel: gated on the sensor cells, keeps each cell's largest entry; rule in `docs/production/data-formats.md`); also the stored hits charge unit, `hits_threshold/16` |
+| `threshold_adc` | ADC | electron/µs | Host, `output.py:to_sparse` on sensor only |
 
 **Wire kernel NPZ caveat:** `tools/responses/{U,V,Y}_plane_kernel.npz` carry `units = 'ADC_per_electron'` plus an `adc_per_electron ≈ 0.005` field. **In this pipeline `tools/kernels.py:load_response_kernels` treats the kernel values as a dimensionless field-impulse contribution** — `intensity (electrons) × kernel → ENC`. The `adc_per_electron`/`electrons_per_adc` metadata is *not* consumed in the JIT path; it's informational, reflecting the kernel's first-principles calibration source. The "ADC" in `_digitize_signal` is just the quantization step (round + pedestal + clip) on values that the downstream electronics chain has shaped into ADC-scale.
 
@@ -200,45 +199,42 @@ from tools.config import create_track_hits_config
 
 detector_config = generate_detector('config/cubic_wireplane_config.yaml')
 simulator = DetectorSimulator(detector_config, include_track_hits=True, include_digitize=True)
-deposits = load_event('data.h5', simulator.config, event_idx=0)
+deposits = load_event('step.h5', simulator.config, event_idx=0)   # edep-sim step file
 response_signals, track_hits_raw, deposits = simulator.process_event(deposits, key=jax.random.PRNGKey(42))
 ```
 
 ### Batch production
 ```bash
-python3 production/run_batch.py --data events.h5 --events 100 --dataset myrun --outdir output/
-python3 production/run_batch.py --data events.h5 --intrinsic --electronics --workers 2
-
-# Recommended: generate optimized config with profiler, then use it
-python3 -m profiler.setup_production --data events.h5 --config config/cubic_wireplane_config.yaml
-python3 production/run_batch.py --data events.h5 \
+# Recommended: generate an optimized config with the profiler, then use it
+python3 -m profiler.setup_production --data step.h5 --config config/cubic_wireplane_config.yaml
+python3 production/run_batch.py --data step.h5 --merge-output run0 \
     --config config/cubic_wireplane_config.yaml \
     --production-config config/production_cubic_wireplane_config.yaml
 ```
 
-The profiler scans data (CPU) and benchmarks the sim (GPU, chunks + maxg_medium only) to set `total_pad`, `maxg`/`maxg_medium`, box dims, `max_keys`, `response_chunk`, `hits_chunk`, `threshold_adc`, `corr_threshold`. `max_keys` is a **charge-aware geometry estimate** (`estimate_max_keys.py`): per deposit, count response-kernel cells clearing the absolute `inter_thresh` for that deposit's intensity (recombination × attenuation), summed — then corrected by a per-readout overlap knob (**pixel `c*=2.5`** threshold, **wire `÷3.79`** factor; calibrated on doraemon, verify with `compare_max_keys`). Track-hits is **box mode by default**. Without a profiled config, mis-sized `total_pad`/`max_keys`/`max_buckets` raise `RuntimeError` (or truncate+log) at runtime. See `profiler/README.md`.
+The profiler scans data (CPU) and benchmarks the sim (GPU, chunks + maxg_medium only) to set `total_pad`, `maxg`/`maxg_medium`, box dims, `max_keys`, `response_chunk`, `hits_chunk`, `threshold_adc`, `hits_threshold`. `max_keys` is a **charge-aware geometry estimate** (`estimate_max_keys.py`): per deposit, count response-kernel cells clearing the absolute `inter_thresh` for that deposit's intensity (recombination × attenuation), summed — then corrected by a per-readout overlap knob (**pixel `c*=2.5`** threshold, **wire `÷3.79`** factor; calibrated on doraemon, verify with `compare_max_keys`). Track-hits is **box mode by default**. Without a profiled config, mis-sized `total_pad`/`max_keys`/`maxg`/`max_buckets` raise `RuntimeError`; run_batch logs and skips the event. The production config's `detector_config` must be the `--config` file; unknown keys are an error. See `profiler/README.md`.
 
-Produces three HDF5 file types per batch:
-- `{dataset}_sensor_{NNNN}.h5` — sparse thresholded raw readout (delta-encoded, uint16 if digitized)
-- `{dataset}_step_{NNNN}.h5` — 3D truth deposits (pure physics: positions + de/dx/theta/phi/t0_us + charge/photons; no instance or track info)
-- `{dataset}_hits_{NNNN}.h5` — per-particle charge per wire/pixel cell (wire: drifted charge with diffusion, *before* the detector response, so it does not sum to the sensor; pixel: the sensor signal itself) + group machinery (deposit_to_group, qs_fractions, group_to_track per volume; per-plane CSR-encoded pixel entries)
+Input is edep-sim step files (`config.attrs['format_version'] == 3` output). The events of all `--data` inputs, in order, go into one file set named by `--merge-output NAME`:
+- `{dataset}_sensor_{NAME}.h5` — sparse thresholded readout (delta-encoded; wire uint16 if digitized, pixel int32)
+- `{dataset}_hits_{NAME}.h5` — per plane, the cells of each group (1-based ids per volume) and the group's charge there, as int32 in units of `hits_threshold/16` (wire: charge before the detector response, so it does not sum to the sensor; pixel: the sensor signal, gated on the sensor cells — `save.select_hits`)
+- `{dataset}_step_deposit_{NAME}.h5` — per volume, the step-file rows inside it, their charge and photons, the group runs and the readout-window bits
 
-A fourth file, `{dataset}_labl_{NNNN}.h5`, carries per-track labels and the per-deposit → track_id foreign key. It is produced separately via `production/make_labl.py` (temp stand-in; reads hits + edepsim). See `production/README.md` for the labl schema and workflow.
+Labels are written by pysupera. The schema is in `docs/production/data-formats.md`.
 
-Events are stored as `entry_NNNNNN` groups (`/config` attr `format_version = 2`; older files use `event_NNN`). Use `production/entries.py` rather than building names; `production/load.py` reads both.
+Events are stored as `entry_NNNNNN` groups; their attributes (`source_index`, `source_event_idx`, `event_id`, and `job_id`/`job_event` for dprod inputs) say which event they are. `event_id` comes from the input's `/dprod/events`, else it is the running entry index plus `--event-id-offset`; each event's noise key is `fold_in(PRNGKey(seed), event_id)`. See `production/entries.py`.
 
-Threaded save architecture: reader prefetch thread loads the next event's HDF5 while GPU sim runs; main thread dispatches sim; save worker threads (default 2) encode CSR + write HDF5 in parallel with per-file locks (`sen_lock`, `step_lock`, `hits_lock`) so sensor/step/hits writes overlap across workers. Enable `JAXTPC_PROFILE_SAVE=1` to see per-phase timings (encode/lockwait/write-sensor/write-step/write-hits) in the save log.
+Threaded save architecture: reader prefetch threads load and group the next events while the GPU sim runs; main thread dispatches sim; save worker threads (default 2) do `to_sparse`, hits selection/encoding and the HDF5 writes in parallel, one lock per output file. Enable `JAXTPC_PROFILE_SAVE=1` to see per-phase timings in the save log.
 
-**Output compression** (`--codec`, default `blosc-zstd`): all datasets are compressed with the codec set via `production/save.py:set_codec`. blosc-zstd is smaller than gzip *and* faster on both read and write (gzip is Pareto-dominated). Alternatives: `blosc-lz4hc` (gzip's size, ~4× faster reads), `blosc-lz4` (fastest read+write, +19% size), `gzip`, `lzf`. **Reading non-gzip output requires `import hdf5plugin`** — `production/load.py` and pimm-data's readers register it automatically; ad-hoc `h5py` consumers must import it themselves. Re-encode existing files between codecs with `pimm-data/scripts/transcode_codec.py`.
+**Output compression** (`--codec`, default `blosc-zstd`): all datasets are compressed with the codec set via `production/save.py:set_codec`. blosc-zstd is smaller than gzip *and* faster on both read and write (gzip is Pareto-dominated). Alternatives: `blosc-lz4hc` (gzip's size, ~4× faster reads), `blosc-lz4` (fastest read+write, +19% size), `gzip`, `lzf`. **Reading non-gzip output requires `import hdf5plugin`** — `production/load.py` registers it; ad-hoc `h5py` consumers must import it themselves.
 
 ### Loading production output
 ```python
-from production.load import build_viz_config, load_event_sensor, load_event_step, load_event_hits
+from production.load import build_viz_config, load_event_sensor, load_step3, load_step_deposit, load_hits3
 
-viz_config = build_viz_config('output/sensor/sim_sensor_0000.h5')
-dense_signals, attrs, pedestals = load_event_sensor(sensor_path, event_idx=0)
-volumes = load_event_step(step_path, event_idx=0)
-track_hits, truth_dense, g2t, d2g, qs = load_event_hits(hits_path, event_idx=0)
+viz_config = build_viz_config(sensor_path)
+signals, attrs, pedestals = load_event_sensor(sensor_path, 0, as_sparse=True)
+depo = load_step_deposit(step_deposit_path, 'entry_000000')   # {volume: step_index, charge, photons, group, in_window}
+hits = load_hits3(hits_path, 'entry_000000')                  # {(volume, plane): coordinates, group, charge}
 ```
 
 ### Tests
@@ -309,5 +305,5 @@ Per-volume routing is not practical: `lax.scan`/`vmap` require uniform shapes ac
 - JIT compilation causes initial warmup; `simulator.warm_up()` triggers it with dummy data
 - Memory management important for large events (500k+ deposits per volume) — pixel readout uses the box (group-as-bucket) track-hits path by default; `--bucketed` is an optional wire-only sensor-accumulation memory-saver (not required for pixel). Use the profiler to size capacities (`total_pad`/`max_keys`/`maxg`)
 - Response kernels stored as NPZ in `tools/responses/` (U/V/Y plane types)
-- Group ids in production `hits/` files are **1-based** (entry `group_to_track[0]` is unused); see `production/README.md` for the full correspondence schema
+- Group ids in production `hits/` and `step_deposit/` files are **1-based** per volume; see `docs/production/data-formats.md`
 - Do not add Claude as a `Co-Authored-By` trailer on commits

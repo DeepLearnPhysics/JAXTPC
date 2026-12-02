@@ -10,7 +10,7 @@ Produces intermediate plots every --plot-every steps:
 
 Run from project root:
     python3 closure/segments/run.py --n-seg 10000 --steps 1000
-    python3 closure/segments/run.py --data mpvmpr_20.h5 --n-seg 10000 --steps 1000 \
+    python3 closure/segments/run.py --data step.h5 --n-seg 10000 --steps 1000 \
         --e-scale 5.0 --lr-e-mult 0.1 --mode baseline
 """
 
@@ -24,7 +24,7 @@ import optax
 
 from tools.geometry import generate_detector
 from tools.simulation import DetectorSimulator
-from tools.loader import load_particle_step_data, build_deposit_data
+from tools.loader import StepFile, build_deposit_data
 from tools.losses import sobolev_loss_geomean_log1p, make_sobolev_weight
 from tools.visualization import visualize_wire_signals
 from functools import partial
@@ -561,7 +561,7 @@ def run_full_closure(h5_path, event_idx=0, n_seg=40000, total_steps=3000,
     Parameters
     ----------
     h5_path : str
-        Path to HDF5 event file.
+        Path to edep-sim step file.
     event_idx : int
         Event index in HDF5 file.
     n_seg : int
@@ -604,7 +604,8 @@ def run_full_closure(h5_path, event_idx=0, n_seg=40000, total_steps=3000,
 
     # --- 1. Load data ---
     print("\nLoading event data...")
-    raw = load_particle_step_data(h5_path, event_idx, verbose=False)
+    with StepFile(h5_path) as sf:
+        raw = sf.read(event_idx)
     n_truth = raw['positions_mm'].shape[0]
     truth_total_de = float(np.sum(raw['de']))
     print(f"  {n_truth:,} segments, total dE={truth_total_de:.2f} MeV")
@@ -648,9 +649,8 @@ def run_full_closure(h5_path, event_idx=0, n_seg=40000, total_steps=3000,
     forced_t0 = np.zeros(n_truth, dtype=np.float32)
     deposits = build_deposit_data(
         raw['positions_mm'], raw['de'], raw['dx'], sim_truth.config,
-        theta=raw['theta'], phi=raw['phi'], track_ids=raw['track_ids'],
-        t0_us=forced_t0, interaction_ids=raw.get('interaction_ids'),
-        root_track_ids=raw.get('root_track_ids'), pdg=raw.get('pdg'))
+        theta=raw['theta'], phi=raw['phi'], track_ids=raw['track_id'],
+        t0_us=forced_t0)
 
     t0 = time.time()
     response_signals, _, _ = sim_truth.process_event(deposits)
@@ -717,7 +717,7 @@ def run_full_closure(h5_path, event_idx=0, n_seg=40000, total_steps=3000,
     init_de = truth_de[indices].copy() * e_scale
 
     # Per-track position jitter (one offset per track, preserves within-track coherence)
-    truth_tids = np.asarray(raw['track_ids'])
+    truth_tids = np.asarray(raw['track_id'])
     init_tids = truth_tids[indices]
     for tid in np.unique(init_tids):
         init_pos[init_tids == tid] += rng.normal(0, cfg['pos_jitter_mm'], size=3)
@@ -933,8 +933,8 @@ def run_full_closure(h5_path, event_idx=0, n_seg=40000, total_steps=3000,
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
         description='Full event closure analysis')
-    parser.add_argument('--data', default='mpvmpr_20.h5',
-                        help='Path to HDF5 event file (default: mpvmpr_20.h5)')
+    parser.add_argument('--data', required=True,
+                        help='Path to edep-sim step file (edep-sim step file)')
     parser.add_argument('--config-yaml', default='config/cubic_wireplane_config.yaml',
                         help='Path to detector YAML config (default: config/cubic_wireplane_config.yaml)')
     parser.add_argument('--event', type=int, default=0,

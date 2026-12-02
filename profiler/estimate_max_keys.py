@@ -14,7 +14,7 @@ Wire: CDF diffusion kernel evaluated at output resolution.
 Pixel: actual response kernel evaluated via apply_pixel_diffusion_response.
 
 Usage:
-    python3 -m profiler.estimate_max_keys --data events.h5 --config config.yaml
+    python3 -m profiler.estimate_max_keys --data step.h5 --config config.yaml
     python3 -m profiler.estimate_max_keys --data f1.h5 f2.h5 --config config.yaml --total-pad 900000
 """
 
@@ -28,13 +28,12 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import h5py
 import numpy as np
 from scipy.special import erf
 
 from tools.geometry import generate_detector
 from tools.config import create_sim_config
-from tools.loader import compute_group_ids
+from tools.loader import StepFile, compute_group_ids
 
 THRESH_FRAC = 0.005
 
@@ -197,7 +196,7 @@ def build_charge_model(detector_config):
     Replicates tools/recombination (Modified Box / EMB) so the estimate's
     per-deposit intensity tracks the real charge that drives how far down the
     kernel tail clears the absolute inter_thresh. detector_config is the parsed
-    YAML dict. NOTE: pstep dx is in mm (like positions); converted to cm here.
+    YAML dict. NOTE: step dx is in mm (like positions); converted to cm here.
     """
     sim = detector_config.get('simulation', {})
     med = detector_config.get('medium', {}).get('properties', {})
@@ -272,7 +271,7 @@ def _estimate_keys_charge_aware(s_idx, intensity, keep, value_table, inter_thres
     return total
 
 
-def estimate_keys_for_event(pstep_data, sim_config, element_tables,
+def estimate_keys_for_event(step, sim_config, element_tables,
                             group_size=5, gap_threshold_mm=5.0,
                             value_tables=None, charge_model=None,
                             inter_thresh=1.0):
@@ -286,30 +285,16 @@ def estimate_keys_for_event(pstep_data, sim_config, element_tables,
     Returns (results, vol_deps) where results = {(vol, plane): n_keys}
     and vol_deps = {vol: n_deposits}.
     """
-    positions_mm = np.column_stack([
-        pstep_data['x'].astype(np.float32),
-        pstep_data['y'].astype(np.float32),
-        pstep_data['z'].astype(np.float32),
-    ])
-    de = pstep_data['de'].astype(np.float32)
-    track_ids = pstep_data['track_id'].astype(np.int32)
-    n = len(de)
-    dx = (pstep_data['dx'].astype(np.float32) if 'dx' in pstep_data.dtype.names
-          else np.ones(n, np.float32))
+    positions_mm = step['positions_mm']
+    de = step['de'].astype(np.float32)
+    track_ids = step['track_id'].astype(np.int32)
+    dx = step['dx'].astype(np.float32)
     # phi_drift = angle between track and the E-field (||x, no SCE here):
     # arccos(|sin(theta)cos(phi)|). Used by the EMB recombination charge model.
-    if {'theta', 'phi'} <= set(pstep_data.dtype.names):
-        _th = pstep_data['theta'].astype(np.float32)
-        _ph = pstep_data['phi'].astype(np.float32)
-        phi_drift_all = np.arccos(
-            np.clip(np.abs(np.sin(_th) * np.cos(_ph)), 0.0, 1.0))
-    else:
-        phi_drift_all = np.zeros(n, np.float32)
-
-    if 't' in pstep_data.dtype.names:
-        t0_us = pstep_data['t'].astype(np.float32) / 1000.0
-    else:
-        t0_us = np.zeros(n, dtype=np.float32)
+    _th = step['theta'].astype(np.float32)
+    _ph = step['phi'].astype(np.float32)
+    phi_drift_all = np.arccos(np.clip(np.abs(np.sin(_th) * np.cos(_ph)), 0.0, 1.0))
+    t0_us = step['t'].astype(np.float32) / 1000.0
 
     pos_cm = positions_mm / 10.0
     results = {}
@@ -463,15 +448,13 @@ def _scan_file_for_keys(args):
     file_deps = []
     file_keys = []
     file_event_maxes = []
-    with h5py.File(fpath, 'r') as f:
-        ds = f['pstep/lar_vol']
-        n_events = ds.shape[0]
+    with StepFile(fpath) as sf:
+        n_events = sf.n_events
         if max_events is not None:
             n_events = min(n_events, max_events)
         for i in range(n_events):
-            pstep = ds[i]
             event_keys, event_vol_deps = estimate_keys_for_event(
-                pstep, sim_config, element_tables,
+                sf.read(i), sim_config, element_tables,
                 group_size=group_size, gap_threshold_mm=gap_threshold_mm)
 
             event_max = 0

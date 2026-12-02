@@ -16,7 +16,7 @@ python3 -m profiler.setup_production --data run_dir/ \
     -o config/production_pixel.yaml
 
 # Use it in production
-python3 production/run_batch.py --data events.h5 \
+python3 production/run_batch.py --data step.h5 --merge-output run0 \
     --config config/cubic_pixel_config.yaml \
     --production-config config/production_pixel.yaml
 ```
@@ -35,12 +35,11 @@ when any of these change:
 | Detector YAML (pitch, drift, readout window, response) | `max_keys`, box dims, chunks |
 | Group definition (`--group-size`, `--gap-threshold`) | `maxg`, box dims; pass the same values to `run_batch` |
 
-The input is the edep-sim HDF5 schema read by `tools/loader.py`
-(`pstep/lar_vol`, one entry per event). Convert other Geant4 output to it first;
-`x`/`y`/`z` (or `position`) and `dx` in mm, `de` in MeV, `t` in ns, plus `theta`,
-`phi`, `track_id`, `pdg` and `ancestor_track_id`. A missing field is filled with a
-default (zeros; ones for `track_id`), not reported. Positions must be in the detector YAML's frame: deposits
-outside every volume are dropped without a message.
+The input is the edep-sim step file read by `tools/loader.py:StepFile` (one
+`entry_NNNNNN` group per event: `positions` and `dx` in mm, `de` in MeV, `t` in
+ns, `theta`, `phi`, `p`, `track_id`), the same file `run_batch` reads. Positions
+must be in the detector YAML's frame: deposits outside every volume are dropped
+without a message.
 
 1. **Scan and benchmark** on files spread over the whole sample, not the first
    few (capacities are set by rare large events):
@@ -76,7 +75,7 @@ outside every volume are dropped without a message.
 | 1. Combined scan | `total_pad`, `maxg`, box dims, **`max_keys`** | **CPU** (parallel `--workers`) |
 | 2. Chunk optimization | `response_chunk`, `hits_chunk` | GPU (one JIT per candidate) |
 | 3. maxg benchmark | `maxg_medium` (tiered-routing split) | GPU |
-| 4. Threshold analysis (`--run-thresholds`) | `corr_threshold`, `threshold_adc` | GPU |
+| 4. Threshold analysis (`--run-thresholds`) | `hits_threshold`, `threshold_adc` | GPU |
 
 **Only steps 2–4 need the GPU.** Step 1 is one CPU pass that yields: deposit counts
 → `total_pad` (max, or `--use-p999`); the n_groups distribution → `maxg` (p99.95,
@@ -146,7 +145,7 @@ python3 profiler/scan_values.py --config config/cubic_pixel_config.yaml --data r
   (pass `value_tables` + `charge_model` + `key_thresh` for the charge-aware path).
 - **`find_optimal_chunks`** — divisor search → `response_chunk` (track_hits off),
   `hits_chunk` (track_hits on), timed on the GPU.
-- **`threshold_analysis`** — one sim, then post-process sweeps → `corr_threshold`
+- **`threshold_analysis`** — one sim, then post-process sweeps → `hits_threshold`
   (hits charge loss), `threshold_adc` (sparse signal loss). Keeps the largest threshold
   losing ≤1%.
 - Aux/diagnostic: `sweep_chunks(_2d)`, `bench_fit` (GPU timing/peak-mem probes).
@@ -161,12 +160,9 @@ hits_chunk: 28125
 max_keys: 9000000
 maxg: 110000          # group-bucket capacity (p99.95; rare overflow -> reprocess)
 maxg_medium: 50000    # tiered routing: medium-tier maxg
-box_bpy: 8            # pixel per-group footprint dims  (wire: box_bw, box_btw)
-box_bpz: 8
-box_bt: 83
-inter_thresh: 1.0     # in-JIT box cell threshold   (ENC wire / ADC pixel)
-threshold_adc: 2.0    # sparse sensor output cutoff (ADC, both readouts)
-corr_threshold: 25.0  # hits CSR cutoff             (ENC wire / ADC pixel)
+inter_thresh: 1.0     # in-JIT box cell threshold   (ENC wire / e/µs pixel)
+threshold_adc: 2.0    # sparse sensor output cutoff (ADC wire / e/µs pixel)
+hits_threshold: 25.0  # hits cutoff + charge unit/16 (ENC wire / pixel value unit)
 max_buckets: 1000     # bucketed tile capacity (unused for pixel)
 ```
 
@@ -180,12 +176,12 @@ max_buckets: 1000     # bucketed tile capacity (unused for pixel)
 | `max_keys` | box-cell capacity | Step 1 charge-aware estimate (`c*`/`divisor`) |
 | `response_chunk` / `hits_chunk` | fori_loop batch sizes (speed) | Step 2 timing |
 | `inter_thresh` | in-JIT box cell threshold | fixed 1.0 (drives `max_keys`) |
-| `threshold_adc` / `corr_threshold` | output thresholds | Step 4 (`--run-thresholds`) |
+| `threshold_adc` / `hits_threshold` | output thresholds | Step 4 (`--run-thresholds`) |
 
 ## Units caveat (thresholds differ by readout)
 
-- `inter_thresh`, `corr_threshold` — **ENC** (wire) vs **ADC** (pixel).
-- `threshold_adc` — **ADC** for both.
+- `inter_thresh`, `hits_threshold` — **ENC** (wire) vs **electron/µs** (pixel).
+- `threshold_adc` — **ADC** (wire) vs **electron/µs** (pixel).
 
 See `CLAUDE.md` "Units convention".
 
@@ -207,7 +203,7 @@ profiler/
   find_optimal_chunks.py # response_chunk + hits_chunk (GPU timing)
   compare_max_keys.py    # validate/calibrate estimate vs actual box (GPU)
   scan_values.py         # CPU-only values + config patch + plots
-  threshold_analysis.py  # corr_threshold + threshold_adc
+  threshold_analysis.py  # hits_threshold + threshold_adc
   sweep_chunks(_2d).py / bench_fit.py  # aux GPU timing/peak-mem probes
   plots.py / production_config.py / timing.py  # helpers
 ```

@@ -8,6 +8,6 @@ max_keys: 3500000
 maxg: 140000
 maxg_medium: 50000
 inter_thresh: 1.0
-threshold_adc: 2.0
-corr_threshold: 25.0
+threshold_adc: 1.0
+hits_threshold: 10.0
 max_buckets: 1000

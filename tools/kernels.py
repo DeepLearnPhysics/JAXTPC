@@ -511,7 +511,7 @@ def load_response_kernels(response_path=None, num_s=32,
     ENC`` at the hits stage. The wire signal becomes ADC only after the
     downstream electronics → noise → digitize chain. The ``electrons_per_adc``
     metadata is not consumed in the JIT path. Contrast with
-    ``load_pixel_response_kernel`` (pixel kernel bakes in chip gain). See
+    ``load_pixel_response_kernel`` (pixel kernel is induced current). See
     CLAUDE.md "Units convention".
 
     Parameters
@@ -859,6 +859,22 @@ def apply_pixel_diffusion_response(DKernel, s_values, py_offsets, pz_offsets,
         pixel_spacing, num_py, num_pz, rebin_factor)
 
 
+def pixel_response_units(npz_path, time_step_us):
+    """Attributes naming the unit of the pixel values made with this response.
+
+    A pixel value is the mean induced current over the tick, in electron/us;
+    ``pixel_units_per_electron_full_collection`` is what one fully collected
+    electron gives, summed over its ticks (the largest pixel's integral of the
+    response divided by the tick).
+    """
+    with np.load(npz_path) as z:
+        full = float((z['response'].sum(-1) * float(z['time_bin_size'])).max())
+        src = str(z['src'])
+    return {'pixel_units': 'electron/us (mean induced current over the tick)',
+            'pixel_units_per_electron_full_collection': full / float(time_step_us),
+            'pixel_response_src': src}
+
+
 def load_pixel_response_kernel(npz_path, num_s=32, time_spacing=0.5,
                                 pixel_pitch_cm=0.4,
                                 max_sigma_trans_unitless=None,
@@ -871,11 +887,11 @@ def load_pixel_response_kernel(npz_path, num_s=32, time_spacing=0.5,
     Time interpolation extracts at NPZ resolution, then rebins to simulation
     time steps by summing groups of rebin_factor bins.
 
-    Units note: the pixel kernel is calibrated in ADC per drift-electron — the
-    chip gain is *baked into the kernel*. So ``intensity (e-) × kernel → ADC``
-    at the hits stage, and pixel skips the electronics/noise/digitize chain
-    (``electronics.py:447`` etc. short-circuit). Both pixel hits and the
-    group-collapsed signal are in ADC counts. Contrast with
+    Units note: the pixel kernel is the current a drift electron induces
+    (``response`` integrates to 1 over time for full collection), so
+    ``intensity (e-) × kernel`` is the mean induced current per tick in
+    electron/us, and pixel skips the electronics/noise/digitize chain
+    (``pixel_response_units`` names the unit). Contrast with
     ``load_response_kernels`` (wire kernel is dimensionless e-impulse). See
     CLAUDE.md "Units convention".
 

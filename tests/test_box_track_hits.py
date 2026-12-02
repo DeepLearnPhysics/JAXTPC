@@ -89,14 +89,22 @@ def _run(wire_config, box_enabled, maxg=2000):
     return track_hits, n_groups
 
 
+@pytest.mark.parametrize('box', [False, True])
+def test_cell_entries_in_ascending_gid(wire_config, box, cell_gids_ascending):
+    """Merge and box paths: a cell's entries come in ascending group id."""
+    th, _ = _run(wire_config, box_enabled=box)
+    for raw in th.values():
+        cell_gids_ascending(raw)
+
+
 def test_box_matches_merge(wire_config):
     """Box (via config) is structurally identical and numerically ~= merge."""
     th_merge, _ = _run(wire_config, box_enabled=False)
     th_box, _ = _run(wire_config, box_enabled=True)
 
-    keys = sorted(k for k in th_merge if isinstance(k, tuple))
+    keys = sorted(th_merge)
     assert keys, "no per-(vol,plane) track-hits produced"
-    assert keys == sorted(k for k in th_box if isinstance(k, tuple))
+    assert keys == sorted(th_box)
 
     for k in keys:
         m, b = th_merge[k], th_box[k]

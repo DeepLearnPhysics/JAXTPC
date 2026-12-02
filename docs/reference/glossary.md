@@ -7,8 +7,8 @@ concept has a canonical page, the entry links to it rather than restating it.
 
 **ADC** — Analog-to-digital converter counts, the digitized sensor output (12-bit
 by default). Wire hits are in [ENC](#e); the wire *sensor* signal becomes ADC only
-after the electronics → noise → digitize chain. Pixel hits **and** sensor are ADC
-throughout (gain baked into the kernel). See [units](../physics/units.md).
+after the electronics → noise → digitize chain. Pixel hits and sensor are not ADC:
+they are the mean induced current per tick, in electron/µs. See [units](../physics/units.md).
 
 **Anode-referenced** — In the volume-local frame the anode sits at `x_local = 0`
 and drift runs toward `−x`, so `x_local = drift_direction * (x_anode − x_global) ≥ 0`
@@ -68,8 +68,9 @@ correction `β_eff(φ)` so tracks parallel to the E-field recombine more. See
 ## G
 
 **Group** — A run of consecutive deposits of one track (split on spatial gaps),
-the unit of the box track-hits path. **Group ids in production `hits/` files are
-1-based** — entry `group_to_track[0]` is unused. Groups never span volumes.
+the unit of the box track-hits path. **Group ids are 1-based per volume** —
+entry `group_to_track[0]` is unused, and production `hits/` and `step_deposit/`
+files use the same ids. Groups never span volumes.
 
 **`group_to_track`** — Per-volume numpy lookup mapping a `group_id` back to its
 Geant4 track id (kept on the host, outside JIT).

@@ -1,13 +1,13 @@
 """
 Scan HDF5 event files and find the optimal total_pad for a given detector geometry.
 
-Reads positions from pstep data, splits into volumes by geometry ranges, and
+Reads step positions from step files, splits into volumes by geometry ranges, and
 reports per-volume deposit count statistics. No simulation is run.
 
 Usage:
-    python3 -m profiler.find_optimal_pad --data events.h5
+    python3 -m profiler.find_optimal_pad --data step.h5
     python3 -m profiler.find_optimal_pad --data dir_of_h5s/ --config config/sbnd_config.yaml
-    python3 -m profiler.find_optimal_pad --data events.h5 --events 500
+    python3 -m profiler.find_optimal_pad --data step.h5 --events 500
 """
 
 import argparse
@@ -20,10 +20,10 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import h5py
 import numpy as np
 
 from tools.geometry import generate_detector
+from tools.loader import StepFile
 
 
 def get_volume_ranges(detector_config):
@@ -64,19 +64,13 @@ def _scan_file_for_pad(args):
     """Worker: scan one HDF5 file, return (path, per-event counts)."""
     fpath, volume_ranges, max_events = args
     counts = []
-    with h5py.File(fpath, 'r') as f:
-        ds = f['pstep/lar_vol']
-        n_events = ds.shape[0]
+    with StepFile(fpath) as sf:
+        n_events = sf.n_events
         if max_events is not None:
             n_events = min(n_events, max_events)
         for i in range(n_events):
-            row = ds[i]
-            positions_mm = np.column_stack([
-                row['x'].astype(np.float32),
-                row['y'].astype(np.float32),
-                row['z'].astype(np.float32),
-            ])
-            counts.append(count_deposits_per_volume(positions_mm, volume_ranges))
+            counts.append(count_deposits_per_volume(sf.read(i)['positions_mm'],
+                                                    volume_ranges))
     return fpath, counts
 
 

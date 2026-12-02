@@ -283,3 +283,19 @@ def count_compiles():
         # JAX; copy the count so later events are ignored.
         return len(events)
     return count
+
+
+@pytest.fixture
+def cell_gids_ascending():
+    """Check: within each (spatial key, tick) cell of a track-hits tuple, the
+    entries come in ascending group id. production.save.select_hits relies on
+    it (a cell's tied largest entry resolves to the first, the lowest group)."""
+    def check(raw):
+        sk, tk, gk, _, count, _ = raw
+        n = int(count)
+        s, t, g = (np.asarray(x[:n]).astype(np.int64) for x in (sk, tk, gk))
+        order = np.lexsort((np.arange(n), t, s))       # by cell, then emission order
+        same = (s[order][1:] == s[order][:-1]) & (t[order][1:] == t[order][:-1])
+        assert n and same.any(), 'no cell with two entries: nothing checked'
+        assert (np.diff(g[order])[same] > 0).all()
+    return check

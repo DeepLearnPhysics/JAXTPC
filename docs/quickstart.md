@@ -45,11 +45,11 @@ visualize_wire_signals(sparse, cfg, threshold_enc=1200, gamma=0.2, sparse=True)
 plt.show()
 ```
 
-To simulate **real data**, replace step 2 with:
+To simulate **real data** (an edep-sim step file), replace step 2 with:
 
 ```python
 from tools.loader import load_event
-deposits = load_event("events.h5", cfg, event_idx=0)
+deposits = load_event("step.h5", cfg, event_idx=0)
 ```
 
 ## Next steps

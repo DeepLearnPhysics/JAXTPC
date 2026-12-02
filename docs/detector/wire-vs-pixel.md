@@ -12,9 +12,9 @@ shapes, and which post-processing stages run.
 |---|---|---|
 | Sensor geometry | 3 angled 1-D wire planes (U/V/Y) | Single 2-D pixel grid (y×z) |
 | Config | `planes[]` list (`angle`, `wire_spacing`, `distance_from_anode`) | `readout: {type: pixel, pixel_pitch, pixel_shape}`, optional `response_pixel_bin` |
-| Kernel | Dimensionless field-impulse fraction | Chip gain (ADC/e⁻) baked in |
-| Hits-stage units | **ENC** (electrons) | **ADC** |
-| Sensor-signal units | **ADC** (post-digitize) | **ADC** (same pass) |
+| Kernel | Dimensionless field-impulse fraction | Induced current per drift electron |
+| Hits-stage units | **ENC** (electrons) | **electron/µs** |
+| Sensor-signal units | **ADC** (post-digitize) | **electron/µs** (same pass) |
 | Post-chain | electronics → noise → digitize | **skipped** |
 | Passes | response → post-chain | **single pass** (signal + truth together) |
 | Output format | dense / bucketed / wire-sparse | dense pixel grid |
@@ -45,12 +45,13 @@ A pixel volume has a single 2-D grid (`pixel_shape = [num_py, num_pz]`) at
 `pixel_pitch`. Each deposit maps to a center pixel plus a fractional offset, and
 the pixel kernel spreads charge over neighboring pixels in (y, z, t).
 
-The pixel kernel has the **chip gain baked in** (ADC per drift electron), so the
-response is already in **ADC** — there is no separate electronics, noise, or
-digitize step:
+The pixel kernel is the **current a drift electron induces** on the pixels
+(it integrates to 1 over time for a fully collected electron), so the response
+is the mean induced current over each tick, in **electron/µs** — there is no
+separate electronics, noise, or digitize step:
 
 ```
-response → sensor (ADC)     # electronics / noise / digitize are skipped
+response → sensor (electron/µs)     # electronics / noise / digitize are skipped
 ```
 
 ### Single-pass: signal and truth from one response pass
@@ -79,11 +80,11 @@ this is the footgun that bites most often:
 
 | Threshold | Wire | Pixel |
 |---|---|---|
-| `inter_thresh` | ENC | ADC |
-| `corr_threshold` / `hits_threshold` | ENC | ADC |
-| `threshold_adc` | ADC | ADC |
+| `inter_thresh` | ENC | electron/µs |
+| `hits_threshold` | ENC | electron/µs |
+| `threshold_adc` | ADC | electron/µs |
 
-The wire hits stage is ENC while the pixel hits stage is ADC, so a threshold set
+The wire hits stage is ENC while the pixel values are mean induced current per tick (electron/µs), so a threshold set
 for one readout is not portable to the other. See [units](../physics/units.md)
 for the canonical table and the full explanation of where each threshold is
 applied.

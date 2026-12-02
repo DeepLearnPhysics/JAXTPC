@@ -2,7 +2,8 @@
 Measure charge/signal loss from thresholding at various levels.
 
 Two independent thresholds:
-  1. corr_threshold: filters correspondence (hits) entries in CSR encoding.
+  1. hits_threshold: selects the hits entries (production.save.select_hits;
+     pixel hits are also gated on the sensor cells at --threshold-adc).
      UNITS DIFFER BY READOUT -- ENC (electrons) for wire, ADC for pixel. The loss
      math uses abs() so it is unit-agnostic, but a mixed wire+pixel detector would
      pool incompatible magnitudes (not guarded; current configs are single-readout).
@@ -15,10 +16,10 @@ post-processing. Does NOT set inter_thresh (hardcoded 1.0 in setup_production; i
 drives max_keys). See CLAUDE.md "Units convention".
 
 Usage:
-    python3 -m profiler.threshold_analysis --data events.h5 --config config.yaml
-    python3 -m profiler.threshold_analysis --data events.h5 --config config.yaml --events 5
-    python3 -m profiler.threshold_analysis --data events.h5 --config config.yaml --mode corr
-    python3 -m profiler.threshold_analysis --data events.h5 --config config.yaml --mode adc
+    python3 -m profiler.threshold_analysis --data step.h5 --config config.yaml
+    python3 -m profiler.threshold_analysis --data step.h5 --config config.yaml --events 5
+    python3 -m profiler.threshold_analysis --data step.h5 --config config.yaml --mode corr
+    python3 -m profiler.threshold_analysis --data step.h5 --config config.yaml --mode adc
 """
 
 import argparse
@@ -60,9 +61,7 @@ def auto_thresholds(values, n=10):
 def collect_corr_values(track_hits_raw):
     """Collect all charge values from track hits for range detection."""
     all_ch = []
-    for pk, raw in track_hits_raw.items():
-        if not isinstance(pk, tuple):
-            continue
+    for raw in track_hits_raw.values():
         count = int(raw[4])
         if count > 0:
             all_ch.append(np.asarray(raw[3][:count], dtype=np.float32))
@@ -85,12 +84,12 @@ def collect_signal_values(response_signals, cfg):
     return np.concatenate(all_sig) if all_sig else np.array([])
 
 
-def analyze_corr_threshold(track_hits_raw, cfg, thresholds):
-    """Sweep corr_threshold values on raw track_hits output.
-
-    Uses abs(charge) for thresholding to handle both wire (positive)
-    and pixel (signed bipolar) track hits.
+def analyze_corr_threshold(track_hits_raw, cfg, thresholds, threshold_adc):
+    """Sweep hits_threshold values on raw track_hits output: the |charge| and
+    the entries that production.save.select_hits keeps (pixel hits gated on
+    the sensor cells at ``threshold_adc``) against all entries.
     """
+    from production.save import select_hits
     results = []
     for thresh in thresholds:
         total_charge = 0.0
@@ -99,25 +98,13 @@ def analyze_corr_threshold(track_hits_raw, cfg, thresholds):
         kept_entries = 0
 
         for pk, raw in track_hits_raw.items():
-            if not isinstance(pk, tuple):
-                continue
-            sk, tk, gk, ch, count, _ = raw
-            P = int(count)
-            if P == 0:
-                continue
-            chs = np.asarray(ch[:P], dtype=np.float32)
-            abs_chs = np.abs(chs)
-
-            total_charge += float(np.sum(abs_chs))
+            P = int(raw[4])
+            total_charge += float(np.abs(np.asarray(raw[3][:P], dtype=np.float32)).sum())
             total_entries += P
-
-            if thresh > 0:
-                keep = abs_chs > thresh
-                kept_charge += float(np.sum(abs_chs[keep]))
-                kept_entries += int(np.sum(keep))
-            else:
-                kept_charge += float(np.sum(abs_chs))
-                kept_entries += P
+            _, _, q = select_hits(raw, cfg.volumes[pk[0]], cfg.num_time_steps,
+                                  threshold_adc, thresh)
+            kept_charge += float(np.abs(q).sum())
+            kept_entries += len(q)
 
         lost_charge = total_charge - kept_charge
         frac_lost = lost_charge / total_charge if total_charge > 0 else 0
@@ -224,14 +211,17 @@ def main():
     parser.add_argument('--mode', choices=['both', 'corr', 'adc'], default='both',
                         help='Which threshold to sweep (default: both)')
     parser.add_argument('--corr-values', type=float, nargs='+', default=None,
-                        help='Custom corr_threshold values to test')
+                        help='Custom hits_threshold values to test')
+    parser.add_argument('--threshold-adc', type=float, default=2.0,
+                        help='Sensor threshold the pixel hits are gated at in the '
+                             'hits_threshold sweep (default 2.0, as run_batch)')
     parser.add_argument('--adc-values', type=float, nargs='+', default=None,
                         help='Custom threshold_adc values to test')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--save-config', default=None,
                         help='Save chosen thresholds to production config YAML')
     parser.add_argument('--save-corr', type=float, default=None,
-                        help='corr_threshold value to save (must be in tested values)')
+                        help='hits_threshold value to save (must be in tested values)')
     parser.add_argument('--save-adc', type=float, default=None,
                         help='threshold_adc value to save (must be in tested values)')
 
@@ -311,7 +301,7 @@ def main():
 
         if do_corr:
             corr_results = analyze_corr_threshold(
-                track_hits_raw, sim.config, corr_thresholds)
+                track_hits_raw, sim.config, corr_thresholds, args.threshold_adc)
             if all_corr is None:
                 all_corr = [{k: 0.0 for k in r} for r in corr_results]
                 for j, r in enumerate(corr_results):
@@ -352,7 +342,7 @@ def main():
 
     # Print results
     if all_corr:
-        print(f'\n  Correspondence Threshold (corr_threshold)')
+        print(f'\n  Hits Threshold (hits_threshold)')
         print(f'  Accumulated over {args.events} event(s)')
         print_corr_results(all_corr)
 
@@ -365,7 +355,7 @@ def main():
         from profiler.production_config import update_config
         updates = {}
         if args.save_corr is not None:
-            updates['corr_threshold'] = args.save_corr
+            updates['hits_threshold'] = args.save_corr
         if args.save_adc is not None:
             updates['threshold_adc'] = args.save_adc
         if updates:

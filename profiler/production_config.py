@@ -16,7 +16,7 @@ File format:
     max_keys: 4000000
     inter_thresh: 1.0
     threshold_adc: 2.0
-    corr_threshold: 25.0
+    hits_threshold: 25.0
     max_buckets: 1000
 """
 
@@ -26,28 +26,22 @@ from datetime import datetime
 import yaml
 
 
-# Fields that production_config manages — maps config key to run_batch arg name
-CONFIG_FIELDS = {
-    'total_pad':      'total_pad',
-    'response_chunk': 'response_chunk',
-    'hits_chunk':     'hits_chunk',
-    'max_keys':       'max_keys',
-    'maxg':           'maxg',
-    'maxg_medium':    'maxg_medium',
-    'inter_thresh':   'inter_thresh',
-    'threshold_adc':  'threshold_adc',
-    'corr_threshold': 'hits_threshold',
-    'max_buckets':    'max_buckets',
-}
+# Fields that production_config manages; each is the run_batch arg of that name
+CONFIG_FIELDS = ('total_pad', 'response_chunk', 'hits_chunk', 'max_keys', 'maxg',
+                 'maxg_medium', 'inter_thresh', 'threshold_adc', 'hits_threshold',
+                 'max_buckets')
 
 
 def load_config(path):
-    """Load a production config YAML. Returns dict of field -> value."""
+    """Load a production config YAML. Returns dict of field -> value, plus
+    'detector_config'; raises on any other key."""
     with open(path, 'r') as f:
-        data = yaml.safe_load(f)
-    if data is None:
-        return {}
-    return {k: v for k, v in data.items() if k in CONFIG_FIELDS or k == 'detector_config'}
+        data = yaml.safe_load(f) or {}
+    unknown = set(data) - set(CONFIG_FIELDS) - {'detector_config', 'generated'}
+    if unknown:
+        raise ValueError(f'{path}: unknown production config keys {sorted(unknown)}')
+    data.pop('generated', None)
+    return data
 
 
 def save_config(path, values, detector_config_path=None):
@@ -128,7 +122,7 @@ def apply_to_args(args, config, explicit=None):
         Modified in-place and returned.
     """
     explicit = explicit or set()
-    for config_key, arg_name in CONFIG_FIELDS.items():
-        if config_key in config and arg_name not in explicit:
-            setattr(args, arg_name, config[config_key])
+    for k in CONFIG_FIELDS:
+        if k in config and k not in explicit:
+            setattr(args, k, config[k])
     return args

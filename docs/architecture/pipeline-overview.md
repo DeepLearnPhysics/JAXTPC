@@ -26,7 +26,7 @@ flowchart LR
   end
   J --> K["sensor (wire)<br/>ADC, 12-bit"]
 
-  G -. "pixel: single pass, gain baked in,<br/>skips electronics/noise/digitize" .-> L["sensor (pixel)<br/>ADC"]
+  G -. "pixel: single pass (induced current),<br/>skips electronics/noise/digitize" .-> L["sensor (pixel)<br/>electron/µs"]
 
   classDef units fill:#eef,stroke:#88a;
   class F,J units;
@@ -114,16 +114,16 @@ For wire readout only, the accumulated ENC signal passes through:
 ### 8. Sensor output
 
 The result is a per-plane sensor readout — wire in **ADC** after digitization,
-pixel in **ADC** directly. See the output types in the
+pixel in **electron/µs** (mean induced current per tick) directly. See the output types in the
 [data model](data-model.md).
 
 ## The units transition
 
 The kernel values are a **dimensionless** field-impulse fraction, so multiplying
 by a deposit's electron count produces **ENC** (electrons). The wire chain shapes
-that ENC and then digitizes it into **ADC**. Pixel readout bakes the chip gain
-into its kernel, so its accumulated signal is already in ADC — which is why it
-needs no separate digitize step.
+that ENC and then digitizes it into **ADC**. The pixel kernel is the current a
+drift electron induces, so the accumulated pixel signal is the mean induced
+current per tick (electron/µs); pixel has no electronics or digitize step.
 → [units](../physics/units.md)
 
 !!! warning "Pixel skips the post-chain"
