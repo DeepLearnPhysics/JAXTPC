@@ -11,6 +11,7 @@ rows track by track: ``positions`` (N, 3) float32 mm, ``t`` (ns), ``de`` (MeV),
 """
 
 import h5py
+import hdf5plugin  # noqa: F401  (blosc/zstd/lz4 filters of compressed step files)
 import jax.numpy as jnp
 import numpy as np
 
