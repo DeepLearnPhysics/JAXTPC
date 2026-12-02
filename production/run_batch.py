@@ -88,18 +88,6 @@ def _get_git_info():
     return repo, commit, dirty
 
 
-def _parse_edepsim_path(data_path):
-    """Try to extract identifiers from an edep-sim path convention.
-
-    Matches: .../{production_version}/run_{run_id}/edepsim_{file_idx}.h5
-    Returns (production_version, run_id, file_idx) or (None, None, None).
-    """
-    m = re.search(r'/([^/]+)/run_(\d+)/edepsim_(\d+)\.h5$', data_path)
-    if m:
-        return m.group(1), int(m.group(2)), int(m.group(3))
-    return None, None, None
-
-
 def _read_dprod_ids(data_path, n_events):
     """The event identity a dprod production attached to an edep-sim file.
 
@@ -117,14 +105,6 @@ def _read_dprod_ids(data_path, n_events):
             raise ValueError(f'{data_path}: /dprod/events/{k} has {len(v)} rows '
                              f'but the file has {n_events} events')
     return ids
-
-
-def _read_edepsim_event_table(data_path):
-    """Read run_id/event_id from edep-sim event/geant4 if present."""
-    with h5py.File(data_path, 'r') as f:
-        if 'event/geant4' not in f:
-            return None
-        return f['event/geant4'][:]
 
 
 # =============================================================================
@@ -367,26 +347,19 @@ def main():
                         help='Load optimized params from profiler config YAML')
     # Event identification
     parser.add_argument('--production-version', default=None,
-                        help='Production version string (e.g. test_00_00_01). '
-                             'Auto-parsed from --data path if not set.')
+                        help='Production version string (e.g. test_00_00_01)')
     parser.add_argument('--run-id', type=int, default=None,
-                        help='Step-sim run ID (e.g. 26628546). '
-                             'Auto-parsed from --data path if not set.')
-    parser.add_argument('--event-id-offset', type=int, default=None,
-                        help='Offset added to source_event_idx to compute '
-                             'globally unique event_id within a run '
-                             '(e.g. edepsim_file_idx * events_per_file). '
-                             'Auto-computed from filename if not set.')
+                        help='Run ID recorded in the output config')
+    parser.add_argument('--event-id-offset', type=int, default=0,
+                        help='Inputs without /dprod/events: event_id is the '
+                             'event\'s running index over all inputs plus this '
+                             'offset (default 0)')
     parser.add_argument('--merge-output', metavar='NAME', default=None,
                         help='Write the events of ALL inputs, in input order, '
                              'into one file set {outdir}/{sensor,step,hits}/'
                              '{dataset}_{sensor,step,hits}_NAME.h5 (no run_ '
                              'subdirectories, no --events-per-file split). '
                              'Entries record which input they came from.')
-    parser.add_argument('--edepsim-ids', action='store_true',
-                        help='Read run_id and event_id from the input file\'s '
-                             'event/geant4 dataset instead of CLI/path. '
-                             'Use when edep-sim files carry meaningful IDs.')
     args = parser.parse_args()
     if args.merge_output is not None:
         if not re.fullmatch(r'[A-Za-z0-9._-]+', args.merge_output):
@@ -790,12 +763,7 @@ def main():
 
     def _prepare_source(src_pos, source_path):
         """Identifiers and event count of one input file; None if it can't be opened."""
-        prod_version, run_id, src_file_idx = _parse_edepsim_path(
-            os.path.abspath(source_path))
-        if args.production_version is not None:
-            prod_version = args.production_version
-        if args.run_id is not None:
-            run_id = args.run_id
+        prod_version, run_id, src_file_idx = args.production_version, args.run_id, None
         try:
             total_events = get_num_events(source_path)
         except Exception as e:
@@ -807,39 +775,34 @@ def main():
         # Event identity. A dprod input (an edep-sim file carrying /dprod/events)
         # names every event itself: copy its ids, derive nothing.
         dprod_ids = _read_dprod_ids(source_path, total_events)
-        edepsim_event_table = None
-        event_id_offset = args.event_id_offset
-        if dprod_ids is not None:
-            if args.run_id is None and len(dprod_ids['job_id']):
-                run_id = int(dprod_ids['job_id'][0])     # job 0 is a valid run id here
-        elif args.edepsim_ids:
-            edepsim_event_table = _read_edepsim_event_table(source_path)
-            if edepsim_event_table is not None:
-                file_run_id = int(edepsim_event_table[0]['run_id'])
-                if run_id is None and file_run_id != 0:
-                    run_id = file_run_id
-        if event_id_offset is None:
-            if src_file_idx is not None and not args.edepsim_ids:
-                event_id_offset = src_file_idx * total_events
-            else:
-                event_id_offset = 0
+        if dprod_ids is not None and args.run_id is None and len(dprod_ids['job_id']):
+            run_id = int(dprod_ids['job_id'][0])
         return {'pos': src_pos, 'path': source_path, 'prod_version': prod_version,
                 'run_id': run_id, 'src_file_idx': src_file_idx,
                 'total_events': total_events, 'num_events': num_events,
-                'dprod_ids': dprod_ids, 'edepsim_event_table': edepsim_event_table,
-                'event_id_offset': event_id_offset}
+                'dprod_ids': dprod_ids}
 
-    def _identity(src, idx, source_index):
-        """(event_id, further entry attributes) of event *idx* of input *src*."""
+    def _check_identity(srcs):
+        """Every input carries /dprod/events, or none does (then the ids are
+        running indices, which /dprod ids could collide with)."""
+        with_ids = {s['dprod_ids'] is not None for s in srcs}
+        if len(with_ids) > 1:
+            raise SystemExit('ERROR: some inputs carry /dprod/events and some do not')
+        if with_ids == {True} and args.event_id_offset:
+            raise SystemExit('ERROR: --event-id-offset applies only to inputs '
+                             'without /dprod/events')
+
+    def _identity(src, idx, source_index, entry_index):
+        """(event_id, further entry attributes) of event *idx* of input *src*,
+        written as entry *entry_index*: the ids from /dprod/events, else the
+        running index over all inputs plus --event-id-offset."""
         attrs = {'source_index': source_index}
         ids = src['dprod_ids']
         if ids is not None:
             attrs['job_id'] = int(ids['job_id'][idx])
             attrs['job_event'] = int(ids['job_event'][idx])
             return int(ids['event_id'][idx]), attrs
-        if src['edepsim_event_table'] is not None:
-            return int(src['edepsim_event_table'][idx]['event_id']), attrs
-        return src['event_id_offset'] + idx, attrs
+        return args.event_id_offset + entry_index, attrs
 
     def _provenance(prod_version, run_id):
         return {'production_version': prod_version, 'run_id': run_id,
@@ -995,7 +958,8 @@ def main():
             idx, deposits_or_exc, t_load_work = item
             local_idx = idx - event_start
             event_key = entry_key(entry_base + local_idx)
-            event_id, entry_attrs = _identity(src, idx, source_index)
+            event_id, entry_attrs = _identity(src, idx, source_index,
+                                              entry_base + local_idx)
             # the event's noise depends only on (--seed, event id), not on the
             # order the events are read or on how they are grouped into jobs
             subkey = jax.random.fold_in(key, event_id)
@@ -1088,15 +1052,15 @@ def main():
         print(f' Source {src["pos"] + 1}/{len(source_files)}: {src["path"]}')
         print('#' * 60)
         print(f'  Run ID:        {src["run_id"]}')
-        print(f'  Events:        {src["num_events"]}/{src["total_events"]} '
-              f'(offset={src["event_id_offset"]}'
-              f'{", ids from /dprod/events" if src["dprod_ids"] is not None else ""})')
+        print(f'  Events:        {src["num_events"]}/{src["total_events"]}'
+              f'{" (ids from /dprod/events)" if src["dprod_ids"] is not None else ""}')
 
     if args.merge_output:
         # ---- All inputs into one sensor/step/hits file set ----
         srcs = [_prepare_source(i, p) for i, p in enumerate(source_files)]
         if any(s is None for s in srcs):
             raise SystemExit('ERROR: --merge-output needs every input; see above')
+        _check_identity(srcs)
         paths = (os.path.join(base_sensor_dir, f'{dataset_name}_sensor_{args.merge_output}.h5'),
                  os.path.join(base_step_dir, f'{dataset_name}_{second_role}_{args.merge_output}.h5'),
                  os.path.join(base_hits_dir, f'{dataset_name}_hits_{args.merge_output}.h5')

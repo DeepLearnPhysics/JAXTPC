@@ -14,8 +14,8 @@ Format 2 (``config.attrs['format_version'] == 2``)
   ``event_id``          its identifier.  With dprod inputs (an edep-sim file
                         carrying ``/dprod/events``) this is the event id that
                         is unique within the production campaign; otherwise
-                        as before (``--edepsim-ids``: edep-sim's own event id;
-                        else ``event_id_offset + source_event_idx``)
+                        the event's running index over all inputs plus
+                        ``--event-id-offset``
   ``job_id``            dprod inputs only: the production job that generated
                         the event (edep-sim's run id)
   ``job_event``         dprod inputs only: the event's number within that job

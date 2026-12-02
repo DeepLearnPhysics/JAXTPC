@@ -44,7 +44,7 @@ volumes use a single `Pixel` plane.
     |---|---|
     | `source_index` | which input it came from: index into `/config/source_files` |
     | `source_event_idx` | its index within that input file |
-    | `event_id` | its identifier. For inputs from a dprod production (an edep-sim file with `/dprod/events`) this is copied from the input and is **unique within the production campaign**; otherwise edep-sim's own event id (`--edepsim-ids`) or `event_id_offset + source_event_idx` |
+    | `event_id` | its identifier. For inputs from a dprod production (an edep-sim file with `/dprod/events`) this is copied from the input and is **unique within the production campaign**; otherwise the event's running index over all inputs plus `--event-id-offset`. Either every input carries `/dprod/events` or none does |
     | `job_id`, `job_event` | dprod inputs only: the production job that generated the event, and its number within that job |
 
     `/config/source_files` lists the input file(s), and `/config.attrs['format_version']`
