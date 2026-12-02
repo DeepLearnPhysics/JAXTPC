@@ -119,8 +119,9 @@ electron/µs (`config.attrs['pixel_units']`); a fully collected electron gives
 ## Hits
 
 Per plane, the cells of each group and the group's charge there: before the
-detector response for wire (so the entries do not sum to the sensor), the
-signal itself for pixel (a cell's entries sum to its sensor value).
+detector response for wire, the signal itself for pixel (all of a cell's
+entries, before selection, sum to its sensor value). Only the selected entries
+are stored (below), so the stored entries of a cell do not sum to the sensor.
 
 ```text
 /entry_{NNNNNN}/volume_{v}/{plane}/
