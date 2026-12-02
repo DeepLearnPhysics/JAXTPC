@@ -181,8 +181,8 @@ hits_chunk: 28125
 max_keys: 9000000
 maxg: 110000          # group-bucket capacity (p99.95; rare overflow → reprocess)
 maxg_medium: 50000    # tiered routing: medium-tier maxg
-inter_thresh: 1.0     # in-JIT box cell threshold   (ENC wire / ADC pixel)
-threshold_adc: 2.0    # sparse sensor output cutoff (ADC, both readouts)
+inter_thresh: 1.0     # in-JIT box cell threshold   (ENC wire / e/µs pixel)
+threshold_adc: 2.0    # sparse sensor output cutoff (ADC wire / e/µs pixel)
 hits_threshold: 25.0  # hits cutoff + charge unit/16 (ENC wire / pixel value unit)
 max_buckets: 1000     # bucketed tile capacity (unused for pixel)
 ```
@@ -190,8 +190,8 @@ max_buckets: 1000     # bucketed tile capacity (unused for pixel)
 ## Thresholds differ by readout
 
 - `inter_thresh` and `hits_threshold` are in **ENC (electrons)** for wire but
-  **ADC** for pixel.
-- `threshold_adc` is **ADC** for both.
+  **electron/µs** for pixel.
+- `threshold_adc` is **ADC** for wire and **electron/µs** for pixel.
 
 This is by design — the same numeric `inter_thresh` implies a different physical
 cut (and thus a different `max_keys` budget) on wire vs pixel. See

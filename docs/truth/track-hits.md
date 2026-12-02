@@ -12,7 +12,7 @@ back to Geant4 **tracks** — plus a per-deposit charge share (`qs_fractions`).
 
 ## Groups: short per-track runs
 
-`loader.compute_group_ids` (`tools/loader.py:539`) assigns every deposit a
+`loader.compute_group_ids` (`tools/loader.py`) assigns every deposit a
 **group id**. A group is a run of up to `group_size` (default 5) *consecutive*
 deposits of a single track, and a new group is forced whenever:
 
@@ -29,7 +29,7 @@ production path bound each group's footprint analytically (see
 
 !!! warning "Group ids are 1-based"
     `group_ids == 0` is reserved for **invalid / padding** deposits. Real groups
-    start at 1 (`tools/loader.py:606`, "Consecutive group IDs (1-based; 0
+    start at 1 (`tools/loader.py`, "Consecutive group IDs (1-based; 0
     reserved for invalid)"). Every downstream stage encodes this: masks use
     `group_ids > 0`, and `group_to_track[0]` is an unused sentinel entry. In
     production `hits/` files the same 1-based convention holds — see
@@ -46,7 +46,7 @@ returns:
 
 ## `qs_fractions`: each deposit's charge share
 
-`compute_qs_fractions` (`tools/track_hits.py:629`) runs **inside JIT** after
+`compute_qs_fractions` (`tools/track_hits.py`) runs **inside JIT** after
 `compute_volume_physics` and gives each deposit its fractional share of its
 group's total recombined charge:
 
@@ -72,7 +72,7 @@ state:
 #  spatial  time      group     charge   n_valid      per-deposit rowsums
 ```
 
-`create_track_hits_fn_for_volume` (`tools/track_hits.py:972`) builds the closure
+`create_track_hits_fn_for_volume` (`tools/track_hits.py`) builds the closure
 that produces it, and selects one of two accumulation strategies via
 `cfg.track_hits.box_enabled`.
 
@@ -81,7 +81,7 @@ that produces it, and selects one of two accumulation strategies via
 `box_enabled=True` — the **group-as-bucket** path. Each group's diffusion-spread
 contributions are scatter-added into a small fixed-size box
 `(MAXG, BW, BT)` located at the group's minimum wire/tick corner
-(`tools/track_hits.py:1055`). Because a group's footprint is bounded by the
+(`tools/track_hits.py`). Because a group's footprint is bounded by the
 grouping rule (`span = (group_size - 1) * gap_threshold_mm`), the box dimensions
 (`box_bw`/`box_btw` for wire, `box_bpy`/`box_bpz`/`box_bt` for pixel) are
 computed **analytically** by `compute_box_dims` — no per-dataset scan needed.
@@ -90,9 +90,9 @@ the raw 6-tuple entries. This is the production default (see PLAN §8b).
 
 ### Merge mode
 
-`box_enabled=False` — the non-default path (`tools/track_hits.py:1121`). Instead
+`box_enabled=False` — the non-default path (`tools/track_hits.py`). Instead
 of local boxes, each chunk's `(spatial, time, group)` keys are merged into a
-running sorted state by `merge_chunk_sensor_hits` (`tools/track_hits.py:297`),
+running sorted state by `merge_chunk_sensor_hits` (`tools/track_hits.py`),
 pruning entries below `inter_thresh` per chunk. It produces the same raw 6-tuple
 shape, so the host-side finalize step is identical. Merge is a live but
 non-default mode; box is preferred because its per-group boxes avoid the global
@@ -105,15 +105,15 @@ alternate (PLAN §8b).
 
 Labeling is deliberately split: the **JIT emits raw group state**, then the
 **host maps groups → tracks**. The production entry point is the
-**`DetectorSimulator.finalize_track_hits` method** (`tools/simulation.py:881`):
+**`DetectorSimulator.finalize_track_hits` method** (`tools/simulation.py`):
 
 ```python
 response_signals, track_hits_raw, deposits = sim.process_event(deposits, key=key)
-track_hits = sim.finalize_track_hits(track_hits_raw)   # host-side labeling
+track_hits = sim.finalize_track_hits(track_hits_raw, deposits.group_to_track)
 ```
 
-The method pops the per-volume `group_to_track` lookups and calls
-`label_from_groups` (`tools/track_hits.py:435`) for each plane, passing the
+The method takes the per-volume `group_to_track` lookups and calls
+`label_from_groups` (`tools/track_hits.py`) for each plane, passing the
 plane's spatial decode function. `label_from_groups` runs on the host (NumPy):
 it maps each group to its track, aggregates charge per `(sensor_position, time,
 track)`, and finds the dominant track per sensor cell — returning
@@ -125,13 +125,13 @@ Doing the label step off-GPU keeps peak device memory down (call it after moving
 
 ```python
 # 1. Load: deposits get group_ids (1-based) + group_to_track per volume
-deposits = load_event('data.h5', sim.config, event_idx=0)
+deposits = load_event('step.h5', sim.config, event_idx=0)   # edep-sim step file
 
 # 2. Simulate: JIT emits raw group state; deposits get qs_fractions filled
 response_signals, track_hits_raw, deposits = sim.process_event(deposits, key=key)
 
 # 3. Finalize on host: groups → tracks (use the METHOD)
-track_hits = sim.finalize_track_hits(track_hits_raw)
+track_hits = sim.finalize_track_hits(track_hits_raw, deposits.group_to_track)
 track_hits[(0, 2)]['labeled_hits']        # (n, [wire, time, charge]) for vol 0, plane Y
 track_hits[(0, 2)]['labeled_track_ids']   # dominant track id per sensor cell
 ```

@@ -246,7 +246,13 @@ def main():
                 if any(opt in sys.argv[1:] for opt in a.option_strings)}
     if args.production_config:
         from profiler.production_config import load_config, apply_to_args
-        apply_to_args(args, load_config(args.production_config), explicit)
+        prod_cfg = load_config(args.production_config)
+        made_for = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                prod_cfg['detector_config'])
+        if not os.path.samefile(made_for, args.config):
+            raise SystemExit(f'ERROR: {args.production_config} was made for '
+                             f'{prod_cfg["detector_config"]}, not {args.config}')
+        apply_to_args(args, prod_cfg, explicit)
         print(f'  Loaded production config: {args.production_config}')
     if args.hits_threshold is None or not args.hits_threshold > 0:
         raise SystemExit('ERROR: --hits-threshold (or hits_threshold in the production '
@@ -372,19 +378,6 @@ def main():
     gc.collect()
     print(f" {time.time() - t0:.1f}s\n")
 
-    # Pixel value unit, from the response file itself
-    pixel_units = None
-    if readout_type == 'pixel':
-        import hashlib
-        npz_path = simulator.pixel_response_path
-        with np.load(npz_path) as z, open(npz_path, 'rb') as fb:
-            full = float((z['response'].sum(-1) * float(z['time_bin_size'])).max())
-            pixel_units = {
-                'pixel_units': 'electron/us (mean induced current over the tick)',
-                'pixel_units_per_electron_full_collection': full / float(cfg.time_step_us),
-                'pixel_response_src': str(z['src']),
-                'pixel_response_sha256': hashlib.sha256(fb.read()).hexdigest()}
-
     # ---- Batch timestamp + git provenance ----
     # path and sha256 of the data files the simulator loaded, in every output
     input_record = input_file_record(simulator.input_files)
@@ -429,8 +422,6 @@ def main():
         # numpy, GIL-free: runs in parallel across workers
         hits_data = {}
         for plane_key, raw in track_hits_raw.items():
-            if not isinstance(plane_key, tuple):
-                continue
             hits_data[plane_key] = encode_hits(
                 *select_hits(raw, cfg.volumes[plane_key[0]], cfg.num_time_steps,
                               threshold_adc, hits_threshold), unit)
@@ -442,8 +433,7 @@ def main():
                                       cfg, pedestals, ev_id, entry_attrs),
             lambda: save_event_hits(f_hits, event_key, hits_data, source_idx,
                                     unit, cfg, ev_id, entry_attrs),
-            lambda: save_event_step_deposit(f_depo, event_key, deposits,
-                                            track_hits_raw['in_window'], source_idx,
+            lambda: save_event_step_deposit(f_depo, event_key, deposits, source_idx,
                                             ev_id, entry_attrs),
         )
         lock_wait, write_time = [], []
@@ -640,7 +630,7 @@ def main():
             write_config3(fo, r, cfg, params, simulator.recomb_model, dataset_name,
                           source_files, n_total, thr, grp, det_yaml,
                           digitization_config=dig_config, provenance=provenance,
-                          pixel_units=pixel_units)
+                          pixel_units=simulator.pixel_units)
             write_input_files(fo, input_record)
 
         save_queue, workers = None, []

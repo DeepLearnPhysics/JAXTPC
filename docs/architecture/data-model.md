@@ -166,5 +166,5 @@ after the traced body during the unstack; see
 
 !!! note "Units of the values"
     Wire `values` are **ENC** before digitization and **ADC** after; pixel
-    `values` are **ADC** (chip gain is baked into the kernel). This wire/pixel
+    `values` are the mean induced current per tick, **electron/µs**. This wire/pixel
     split is intentional — see [units](../physics/units.md).

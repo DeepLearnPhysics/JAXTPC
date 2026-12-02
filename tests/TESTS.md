@@ -172,3 +172,4 @@ The modules above are documented test-by-test; the remaining suites are listed h
 | test_box_track_hits.py | 4 | Box (group-as-bucket) track-hits path |
 | test_qs_fractions.py | 5 | Per-deposit charge-share fractions (`qs_fractions`) |
 | test_pixel_kernel_window.py | 3 | Pixel kernel output window is centred on the deposit pixel: mirror symmetry under u → −u |
+| test_format3.py | 12 | Format 3 files (`production/save.py`, `tools/loader.py`): step file round-trip and volume split, groups as consecutive runs per volume, hits encode/decode for wire and pixel, `select_hits` (pixel sensor gating, largest entry per cell, negative charges and ties; wire cut), stored charge unit, step_deposit |

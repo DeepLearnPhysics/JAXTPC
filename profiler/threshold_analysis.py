@@ -61,9 +61,7 @@ def auto_thresholds(values, n=10):
 def collect_corr_values(track_hits_raw):
     """Collect all charge values from track hits for range detection."""
     all_ch = []
-    for pk, raw in track_hits_raw.items():
-        if not isinstance(pk, tuple):
-            continue
+    for raw in track_hits_raw.values():
         count = int(raw[4])
         if count > 0:
             all_ch.append(np.asarray(raw[3][:count], dtype=np.float32))
@@ -100,8 +98,6 @@ def analyze_corr_threshold(track_hits_raw, cfg, thresholds, threshold_adc):
         kept_entries = 0
 
         for pk, raw in track_hits_raw.items():
-            if not isinstance(pk, tuple):
-                continue
             P = int(raw[4])
             total_charge += float(np.abs(np.asarray(raw[3][:P], dtype=np.float32)).sum())
             total_entries += P

@@ -110,8 +110,8 @@ design. This drives the whole downstream units convention.
 | Loader | `load_response_kernels` | `load_pixel_response_kernel` |
 | Table builder | `generate_dkernel_table` (2-D) | `generate_dkernel_table_3d` (3-D) |
 | Base kernel shape | `(H, W)` = (time, wire), two-sided | `(Hpy, Hpz, Ht)`, distance-indexed, bin centres |
-| Kernel value | **Dimensionless field-impulse fraction** | **ADC per drift-electron** (chip gain baked in) |
-| `intensity × kernel →` | **ENC** (electrons) | **ADC** |
+| Kernel value | **Dimensionless field-impulse fraction** | **Induced current per drift electron** (integrates to 1 over time) |
+| `intensity × kernel →` | **ENC** (electrons) | **electron/µs** (mean induced current per tick) |
 | Downstream chain | response → electronics → noise → digitize → ADC | response → done (no electronics/noise/digitize) |
 | Interp routine | `interpolate_diffusion_kernel` | `interpolate_pixel_response_kernel` (+ time rebin) |
 | Output window | `num_wires` wires | `2h + 1` pixels per axis, offsets `[-h..h]`, `h` = half the pitches the table covers (5×5 for 45 bins at 10 bins/pitch) |

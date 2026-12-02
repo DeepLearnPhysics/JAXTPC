@@ -53,7 +53,7 @@ deposit's drift-derived level `s`.
 The (diffusion-convolved) field/readout response is a kernel table `DKernel`
 indexed by the diffusion level `s`. At runtime the table is interpolated at each
 deposit's `s` to produce per-deposit response contributions. (The wire kernel is
-a dimensionless field-impulse fraction; the pixel kernel bakes in chip gain —
+a dimensionless field-impulse fraction; the pixel kernel is the current a drift electron induces —
 see [units](units.md).)
 
 → [response kernels](response-kernels.md)
@@ -79,9 +79,10 @@ For **wire** readout the raw response (in ENC) is then shaped and digitized:
 
 ### 6′. Single pass — pixel only
 
-**Pixel** readout bakes the chip gain into the kernel and derives both the
-sensor signal and per-group truth from a **single response pass** — it skips the
-electronics → noise → digitize sub-chain entirely, emitting ADC directly.
+**Pixel** readout derives both the sensor signal and per-group truth from a
+**single response pass** of its induced-current kernel — it skips the
+electronics → noise → digitize sub-chain entirely, emitting the mean induced
+current per tick (electron/µs).
 
 → [units](units.md), [wire vs pixel](../detector/wire-vs-pixel.md)
 

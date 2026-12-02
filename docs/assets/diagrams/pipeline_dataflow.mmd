@@ -18,7 +18,7 @@ flowchart LR
   end
   J --> K["sensor (wire)<br/>ADC, 12-bit"]
 
-  G -. "pixel: single pass, gain baked in,<br/>skips electronics/noise/digitize" .-> L["sensor (pixel)<br/>ADC"]
+  G -. "pixel: single pass (induced current),<br/>skips electronics/noise/digitize" .-> L["sensor (pixel)<br/>electron/µs"]
 
   classDef units fill:#eef,stroke:#88a;
   class F,J units;

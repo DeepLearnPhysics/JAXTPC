@@ -154,8 +154,7 @@ def _actual_for_event(sim, fpath, idx, key):
     deposits = load_event(fpath, sim.config, event_idx=idx)
     n_deps = sum(int(v.n_actual) for v in deposits.volumes)
     _, track_hits_raw, _ = sim.process_event(deposits, key=key)
-    actual = {k: int(raw[4]) for k, raw in track_hits_raw.items()
-              if isinstance(k, tuple)}
+    actual = {k: int(raw[4]) for k, raw in track_hits_raw.items()}
     return n_deps, actual
 
 
@@ -209,8 +208,7 @@ def run_rank_validate(args):
         n_deps = sum(int(v.n_actual) for v in deposits.volumes)
         try:
             _, thr, _ = sim.process_event(deposits, key=sub)
-            actual = {k: int(raw[4]) for k, raw in thr.items()
-                      if isinstance(k, tuple)}
+            actual = {k: int(raw[4]) for k, raw in thr.items()}
             act_max = max(actual.values()) if actual else 0
             over = ''
         except RuntimeError as e:

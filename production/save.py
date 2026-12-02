@@ -369,8 +369,7 @@ def group_runs(group_ids):
     return runs.astype(np.uint16)
 
 
-def save_event_step_deposit(f, event_key, deposits, in_window, source_event_idx,
-                            event_id, attrs):
+def save_event_step_deposit(f, event_key, deposits, source_event_idx, event_id, attrs):
     """What the simulation adds to the step file, per volume, rows in step-file
     order of the steps inside that volume:
 
@@ -391,4 +390,4 @@ def save_event_step_deposit(f, event_key, deposits, in_window, source_event_idx,
         _put(vg, 'charge', np.asarray(vol.charge[:n], dtype=np.float32))
         _put(vg, 'photons', np.asarray(vol.photons[:n], dtype=np.float32))
         _put(vg, 'group_runs', group_runs(np.asarray(vol.group_ids[:n])))
-        _put(vg, 'in_window', np.asarray(in_window[v][:n], dtype=np.uint8))
+        _put(vg, 'in_window', np.asarray(deposits.in_window[v][:n], dtype=np.uint8))

@@ -35,7 +35,7 @@ from tools.loader import build_deposit_data, load_event
 # Response kernels (loaded at __init__, used by shared factory)
 from tools.kernels import (
     load_response_kernels, apply_diffusion_response, generate_dkernel_table,
-    load_pixel_response_kernel, apply_pixel_diffusion_response,
+    load_pixel_response_kernel, pixel_response_units, apply_pixel_diffusion_response,
 )
 
 # Track labeling factory + post-processing
@@ -220,6 +220,8 @@ class DetectorSimulator:
         #: {name: path} of every data file the simulator loaded (response
         #: kernels, SCE map, noise spectrum), for provenance
         self.input_files = {}
+        #: pixel readout: attributes naming the pixel value unit (else None)
+        self.pixel_units = None
         if cfg.include_intrinsic_noise:
             self.input_files['noise_spectrum'] = cfg.noise_spectrum_path
 
@@ -254,11 +256,10 @@ class DetectorSimulator:
                 candidate = os.path.join(response_path, 'pixel_response.npz')
                 if os.path.exists(candidate):
                     pixel_response_path = candidate
-            pixlar_path = '/tmp/pixlar-detsim-jax/pixlar/data/pixel_response_shielded.npz'
-            if not os.path.exists(pixel_response_path) and os.path.exists(pixlar_path):
-                pixel_response_path = pixlar_path
-            self.pixel_response_path = pixel_response_path
             self.input_files['pixel_response'] = pixel_response_path
+            #: attributes naming the pixel value unit, from the response file
+            self.pixel_units = pixel_response_units(pixel_response_path,
+                                                    cfg.time_step_us)
             self.response_kernels = load_pixel_response_kernel(
                 pixel_response_path,
                 num_s=d.num_s,
@@ -750,7 +751,8 @@ class DetectorSimulator:
         track_hits : dict
             Keyed by (vol_idx, plane_idx). Contains raw merge state.
         deposits : DepositData
-            Input deposits with charge, photons, qs_fractions filled.
+            Input deposits with charge, photons, qs_fractions and in_window
+            filled.
         """
         if sim_params is None:
             sim_params = self._default_sim_params
@@ -835,18 +837,11 @@ class DetectorSimulator:
                 for p in range(n_readouts):
                     track_hits[(v, p)] = tuple(
                         stacked_hits[i][v, p] for i in range(len(stacked_hits)))
-            track_hits['group_to_track'] = deposits.group_to_track
-            # per deposit, bit p set when its charge reaches plane p inside the
-            # readout window (the window cut of compute_plane/pixel_physics)
-            track_hits['in_window'] = all_in_window
 
             # Check for max_keys overflow
             if cfg.track_hits is not None:
                 max_keys = cfg.track_hits.max_keys
-                for key, raw in track_hits.items():
-                    if not isinstance(key, tuple):
-                        continue
-                    v, p = key
+                for (v, p), raw in track_hits.items():
                     count = int(raw[4])
                     if count >= max_keys:
                         raise RuntimeError(
@@ -895,7 +890,11 @@ class DetectorSimulator:
             )
             for v, vol in enumerate(deposits.volumes)
         )
-        filled_deposits = deposits._replace(volumes=filled_volumes)
+        # per deposit, bit p set when its charge reaches plane p inside the
+        # readout window (the window cut of compute_plane/pixel_physics)
+        filled_deposits = deposits._replace(
+            volumes=filled_volumes,
+            in_window=tuple(all_in_window[v] for v in range(n_volumes)))
 
         return response_signals, track_hits, filled_deposits
 
@@ -922,13 +921,14 @@ class DetectorSimulator:
         )
         return deposits._replace(volumes=filled_volumes)
 
-    def finalize_track_hits(self, track_hits):
-        """Derive track labels from raw group merge state."""
-        group_to_track_per_vol = track_hits.pop('group_to_track')
-        track_hits.pop('in_window', None)
+    def finalize_track_hits(self, track_hits, group_to_track):
+        """Derive track labels from raw group merge state.
+
+        ``group_to_track`` is ``deposits.group_to_track`` of the event.
+        """
         result = {}
         for (vol_idx, plane_idx), raw in track_hits.items():
-            g2t = group_to_track_per_vol[vol_idx]
+            g2t = group_to_track[vol_idx]
             from tools.track_hits import label_from_groups
             state_sk, state_tk, state_gk, state_ch, state_count, row_sums = raw
             decode_fn = self._spatial_decode_fns.get((vol_idx, plane_idx))

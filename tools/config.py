@@ -22,6 +22,9 @@ class DepositData(NamedTuple):
     volumes: tuple          # (VolumeDeposits_0, VolumeDeposits_1, ...) — passed to JIT
     group_to_track: Any     # tuple of np.ndarray lookups per volume (outside JIT only)
     original_indices: Any   # tuple of np.ndarray per volume (outside JIT only)
+    #: per volume, uint8 per deposit: bit p set when its charge reaches plane p
+    #: inside the readout window. Set by DetectorSimulator.process_event.
+    in_window: Any = None
 
 
 class VolumeDeposits(NamedTuple):

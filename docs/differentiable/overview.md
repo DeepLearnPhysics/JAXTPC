@@ -27,11 +27,11 @@ makes reverse-mode differentiation through the `fori_loop` tractable.
 
 !!! warning "Wire-only — pixel is unsupported"
     Constructing with `differentiable=True` on a pixel-readout detector raises
-    `ValueError` (`tools/simulation.py:122`). The differentiable forward is
+    `ValueError` (`tools/simulation.py`). The differentiable forward is
     built only when `self.n_segments is not None and self._readout_type == 'wire'`.
     The pixel differentiable-response factory is a **placeholder** aliased to the
     production one (`_build_response_fn_diff = _build_response_fn`,
-    `tools/simulation.py:422`); it is never reached because construction fails
+    `tools/simulation.py`); it is never reached because construction fails
     first.
 
 !!! note "Response only — no readout post-processing"
@@ -52,11 +52,11 @@ Both call the same internal `_forward_diff` (a `jax.remat`-wrapped
 | `forward_segments(params, positions_mm, de, dx)` | **global** positions + `de`/`dx` | pads internally | you want a traceable call directly inside `jax.grad` |
 
 `forward` expects a `DepositData` already in local coordinates and pads it to
-`total_pad` (`tools/simulation.py:947`).
+`total_pad` (`tools/simulation.py`).
 
 `forward_segments` takes raw **global** positions plus `de`/`dx`, does the
 local-frame transform and per-volume masking *inside* the traced function
-(`tools/simulation.py:970`). Volume selection uses `jax.lax.stop_gradient`
+(`tools/simulation.py`). Volume selection uses `jax.lax.stop_gradient`
 masks — no NumPy splitting — so the whole thing is traceable and can be nested
 inside `jax.grad`. Volume `de` is zeroed for out-of-range positions:
 
@@ -89,7 +89,7 @@ stays fixed while the kernel stays differentiable.
 ## `remat` for memory
 
 The per-volume forward and `_forward_diff` are both wrapped in `jax.remat`
-(`tools/simulation.py:669`, `:680`). Reverse-mode gradients through the deep
+(`tools/simulation.py`). Reverse-mode gradients through the deep
 response graph would otherwise need to store every intermediate activation;
 `remat` recomputes them on the backward pass instead, trading compute for a much
 smaller memory footprint. This is essential for the response accumulation, which

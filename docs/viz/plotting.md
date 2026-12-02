@@ -13,7 +13,7 @@ geometry — number of wires/pixels per plane, time-step, sampling window.
 
 !!! note "Units on these plots"
     Wire signal plots label the colorbar **Signal (ADC)** and take thresholds in
-    **ENC (electrons)**; pixel plots are in **ADC** throughout. The wire vs pixel
+    **ENC (electrons)**; pixel plots are in **electron/µs** (mean induced current per tick) throughout. The wire vs pixel
     unit split is by design — see [units](../physics/units.md) for the full
     threshold-units table (`inter_thresh` / `hits_threshold` / `threshold_adc`).
 
@@ -177,7 +177,7 @@ fig = visualize_wire_signals(sparse, sim.config, threshold_enc=200, sparse=True)
 fig.savefig('wire_signals.png', dpi=150, bbox_inches='tight')
 
 # Track labels, colored by the highest-charge tracks
-track_hits = sim.finalize_track_hits(track_hits_raw)
+track_hits = sim.finalize_track_hits(track_hits_raw, deposits.group_to_track)
 top = get_top_tracks_by_charge(track_hits, top_n=20)
 fig = visualize_track_labels(track_hits, sim.config, top, max_tracks=15)
 fig.savefig('track_labels.png', dpi=150, bbox_inches='tight')

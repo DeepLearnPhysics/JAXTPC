@@ -173,11 +173,11 @@ def test_step_deposit(tmp_path):
     vol = SimpleNamespace(n_actual=4, group_ids=np.array([1, 1, 2, 3, 0, 0]),
                           charge=np.array([1.5, 2, 3, 4, 0, 0], 'f4'),
                           photons=np.array([5, 6, 7, 1e6, 0, 0], 'f4'))
-    dep = SimpleNamespace(volumes=(vol,), original_indices=(np.array([2, 3, 7, 9]),))
-    win = [np.array([7, 3, 0, 1, 0, 0], 'u1')]
+    dep = SimpleNamespace(volumes=(vol,), original_indices=(np.array([2, 3, 7, 9]),),
+                          in_window=(np.array([7, 3, 0, 1, 0, 0], 'u1'),))
     p = str(tmp_path / 'd.h5')
     with h5py.File(p, 'w') as f:
-        save_event_step_deposit(f, 'entry_000000', dep, win, 0, 1009,
+        save_event_step_deposit(f, 'entry_000000', dep, 0, 1009,
                                 {'job_id': 1, 'job_event': 9})
         assert f['entry_000000'].attrs['event_id'] == 1009
     d = load_step_deposit(p, 'entry_000000')[0]

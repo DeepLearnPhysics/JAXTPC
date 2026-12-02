@@ -133,7 +133,7 @@ response_signals, track_hits_raw, deposits = simulator.process_event(
 sparse = simulator.to_sparse(response_signals, threshold_enc=1200)
 
 # Finalize track labels
-track_hits = simulator.finalize_track_hits(track_hits_raw)
+track_hits = simulator.finalize_track_hits(track_hits_raw, deposits.group_to_track)
 ```
 
 ### Production batch

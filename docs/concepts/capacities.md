@@ -177,8 +177,8 @@ readout**, which is a common source of confusion:
 
 - `inter_thresh` (the in-JIT box-cell cutoff that drives `max_keys`) and
   `hits_threshold` (the hits cutoff) are in **ENC (electrons)** for wire but
-  **ADC** for pixel.
-- `threshold_adc` (the sparse sensor cutoff) is **ADC** for both.
+  **electron/µs** for pixel.
+- `threshold_adc` (the sparse sensor cutoff) is **ADC** for wire and **electron/µs** for pixel.
 
 This is by design — see [units](../physics/units.md) for the full table. It
 matters here because `inter_thresh` sets the `max_keys` budget: the same numeric
