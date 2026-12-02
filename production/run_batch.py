@@ -424,7 +424,7 @@ def main():
         for plane_key, raw in track_hits_raw.items():
             hits_data[plane_key] = encode_hits(
                 *select_hits(raw, cfg.volumes[plane_key[0]], cfg.num_time_steps,
-                              threshold_adc, hits_threshold), unit)
+                              _sparse.get(plane_key), hits_threshold), unit)
         if _PROFILE_SAVE:
             _t_enc = time.time() - _t0
 

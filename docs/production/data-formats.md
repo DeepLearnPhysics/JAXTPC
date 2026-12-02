@@ -139,12 +139,13 @@ Axes are `wire`, `time` (wire) or `py`, `pz`, `time` (pixel).
 
 **Which entries are stored** (`production/save.py:select_hits`):
 
-- pixel: an entry (group, cell, q) is stored iff its cell is a sensor cell
-  (`|sum over groups| >= threshold_adc`; the pixel signal is that sum) and
+- pixel: an entry (group, cell, q) is stored iff its cell is one of the stored
+  sensor cells (the sensor's `to_sparse` output, `|value| >= threshold_adc`) and
   `|q| > hits_threshold` or it is the cell's largest-`|q|` entry (ties: the lowest
-  group id, the order in which the simulator emits a cell's entries). So every
-  sensor cell has at least one entry and no entry lies off the sensor, up to cells
-  at the threshold where the GPU and host sums round differently;
+  group id, the order in which the simulator emits a cell's entries). So no entry
+  lies off the sensor, and every sensor cell the simulator emitted an entry for has
+  one; the gate is the sensor's cell list, not a second sum of the entries, so the
+  two agree at the threshold too.
   `hits_threshold` does not bound every entry. Every entry has `|q| > inter_thresh`,
   and `run_batch` requires `inter_thresh >= hits_threshold / 32`, so a kept entry
   never stores charge 0.

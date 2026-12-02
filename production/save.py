@@ -265,14 +265,17 @@ def _group_sizes(group_counts):
     return group_counts.astype(np.uint16)
 
 
-def select_hits(raw, vol, num_time, threshold_adc, hits_threshold):
+def select_hits(raw, vol, num_time, sensor, hits_threshold):
     """One plane's hits entries to store: (gids, coords, charges).
 
-    wire: ``|q| > hits_threshold``. pixel: a cell's entries sum to its sensor
-    value, so an entry is kept iff its cell's ``|sum| >= threshold_adc`` and
-    ``|q| > hits_threshold`` or it is the cell's largest-``|q|`` entry (ties: the
-    first, which is the lowest group id since the simulator emits a cell's
-    entries in ascending group id); see docs/production/data-formats.md.
+    wire: ``|q| > hits_threshold``. pixel: an entry is kept iff its cell is one
+    of the stored sensor cells and ``|q| > hits_threshold`` or it is the cell's
+    largest-``|q|`` entry (ties: the first, which is the lowest group id since
+    the simulator emits a cell's entries in ascending group id); see
+    docs/production/data-formats.md. ``sensor`` is the plane's sparse sensor
+    (``to_sparse`` output: ``pixel_y``, ``pixel_z``, ``time``), unused for wire,
+    so the hits cells are the sensor cells exactly rather than a second sum
+    against ``threshold_adc``.
     ``raw`` is the simulator's ``(sk, tk, gid, ch, count, rowsums)`` for the
     plane, ``vol`` its volume geometry. coords are wire/time or py/pz/time.
     """
@@ -295,7 +298,10 @@ def select_hits(raw, vol, num_time, threshold_adc, hits_threshold):
             new[1:] = cell[1:] != cell[:-1]
             start = np.flatnonzero(new)
             label = np.cumsum(new) - 1
-            on = np.abs(np.add.reduceat(q[order], start)) >= threshold_adc
+            sensor_cell = ((np.asarray(sensor['pixel_y'], np.int64) * num_pz
+                            + np.asarray(sensor['pixel_z'])) * num_time
+                           + np.asarray(sensor['time']))
+            on = np.isin(cell[start], sensor_cell)
             at_peak = np.flatnonzero(m == np.maximum.reduceat(m, start)[label])
             largest = at_peak[np.searchsorted(at_peak, start)]
             kept = on[label] & (m > hits_threshold)

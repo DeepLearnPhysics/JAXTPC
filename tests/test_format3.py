@@ -120,13 +120,23 @@ def raw_tuple(py, pz, t, gid, q, pad=7):
             junk(np.asarray(gid), 0), junk(np.asarray(q, np.float32), 99.0), len(q), None)
 
 
+def sensor_of(py, pz, t, q, threshold_adc):
+    """A to_sparse-like pixel sensor: the cells whose |sum of q| >= threshold_adc."""
+    py, pz, t = (np.asarray(a, np.int64) for a in (py, pz, t))
+    u, inv = np.unique((py * NPZ + pz) * NT + t, return_inverse=True)
+    on = u[np.abs(np.bincount(inv, weights=np.asarray(q, np.float64), minlength=len(u)))
+           >= threshold_adc]
+    return {'pixel_y': on // NT // NPZ, 'pixel_z': on // NT % NPZ, 'time': on % NT}
+
+
 def test_select_pixel_rule():
     rng = np.random.default_rng(3)
     n = 6000
     py, pz, t = rng.integers(0, 6, n), rng.integers(0, 5, n), rng.integers(0, 30, n)
     gid = rng.integers(1, 300, n)
     q = rng.normal(0, 8, n).astype(np.float32)          # bipolar, many below t2
-    g, co, qq = select_hits(raw_tuple(py, pz, t, gid, q), PIX, NT, 20.0, 10.0)
+    g, co, qq = select_hits(raw_tuple(py, pz, t, gid, q), PIX, NT,
+                            sensor_of(py, pz, t, q, 20.0), 10.0)
     cell = (co['py'] * NPZ + co['pz']) * NT + co['time']
     allcell = (py * NPZ + pz) * NT + t
     u, inv = np.unique(allcell, return_inverse=True)
@@ -148,16 +158,27 @@ def test_select_pixel_negative_and_ties():
     py, pz, t = [1, 1, 1, 1, 3, 2], [2, 2, 2, 2, 0, 0], [7, 7, 7, 7, 4, 4]
     gid = [2, 5, 9, 4, 1, 3]
     q = [-6.0, 6.0, 6.0, 3.0, 25.0, 4.0]
-    g, co, qq = select_hits(raw_tuple(py, pz, t, gid, q), PIX, NT, 5.0, 10.0)
+    g, co, qq = select_hits(raw_tuple(py, pz, t, gid, q), PIX, NT,
+                            sensor_of(py, pz, t, q, 5.0), 10.0)
     assert g.tolist() == [2, 1] and qq.tolist() == [-6.0, 25.0]
+
+
+def test_select_pixel_follows_sensor_cells():
+    # the gate is the stored sensor cells, not a second sum of the hits entries:
+    # cell A (hits sum 19.9) is on the sensor, cell B (hits sum 25) is not
+    py, pz, t, gid, q = [1, 1, 2], [0, 0, 3], [5, 5, 9], [1, 2, 3], [12.0, 7.9, 25.0]
+    sensor = {'pixel_y': np.array([1]), 'pixel_z': np.array([0]), 'time': np.array([5])}
+    g, co, qq = select_hits(raw_tuple(py, pz, t, gid, q), PIX, NT, sensor, 10.0)
+    assert g.tolist() == [1] and qq.tolist() == [12.0]
 
 
 def test_select_wire_and_empty():
     w = SimpleNamespace(readout_type='wire')
     g, co, qq = select_hits(raw_tuple([0, 0], [3, 4], [1, 2], [1, 2], [30.0, 9.0]),
-                             w, NT, 20.0, 10.0)
+                             w, NT, None, 10.0)
     assert g.tolist() == [1] and co['wire'].tolist() == [3]
-    g, co, qq = select_hits(raw_tuple([], [], [], [], []), PIX, NT, 20.0, 10.0)
+    g, co, qq = select_hits(raw_tuple([], [], [], [], []), PIX, NT,
+                            sensor_of([], [], [], [], 20.0), 10.0)
     assert len(g) == 0 and set(co) == {'py', 'pz', 'time'}
 
 
@@ -165,7 +186,8 @@ def test_kept_below_threshold_stores_nonzero():
     # entries have |q| > inter_thresh >= t2/32 (run_batch checks it): never stored as 0
     t2 = 10.0
     q = np.array([t2 / 32 * 1.001, -t2 / 32 * 1.001], np.float32)
-    g, co, qq = select_hits(raw_tuple([0, 0], [0, 1], [0, 0], [1, 2], q), PIX, NT, 0.3, t2)
+    g, co, qq = select_hits(raw_tuple([0, 0], [0, 1], [0, 0], [1, 2], q), PIX, NT,
+                            sensor_of([0, 0], [0, 1], [0, 0], q, 0.3), t2)
     assert len(qq) == 2
     assert (encode_hits(g, co, qq, t2 / 16)['charge'] != 0).all()
 

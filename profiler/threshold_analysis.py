@@ -35,6 +35,7 @@ from tools.geometry import generate_detector
 from tools.config import create_track_hits_config
 from tools.simulation import DetectorSimulator
 from tools.loader import load_event
+from tools.output import to_sparse
 from profiler.timing import sync_result
 
 
@@ -70,7 +71,6 @@ def collect_corr_values(track_hits_raw):
 
 def collect_signal_values(response_signals, cfg):
     """Collect all signal values from response for range detection."""
-    from tools.output import to_sparse
     sparse = to_sparse(response_signals, cfg, threshold_adc=0.0)
     all_sig = []
     for sp in sparse.values():
@@ -84,10 +84,11 @@ def collect_signal_values(response_signals, cfg):
     return np.concatenate(all_sig) if all_sig else np.array([])
 
 
-def analyze_corr_threshold(track_hits_raw, cfg, thresholds, threshold_adc):
+def analyze_corr_threshold(track_hits_raw, cfg, thresholds, sensor):
     """Sweep hits_threshold values on raw track_hits output: the |charge| and
     the entries that production.save.select_hits keeps (pixel hits gated on
-    the sensor cells at ``threshold_adc``) against all entries.
+    the cells of ``sensor``, the event's ``to_sparse`` output at the production
+    ``threshold_adc``) against all entries.
     """
     from production.save import select_hits
     results = []
@@ -102,7 +103,7 @@ def analyze_corr_threshold(track_hits_raw, cfg, thresholds, threshold_adc):
             total_charge += float(np.abs(np.asarray(raw[3][:P], dtype=np.float32)).sum())
             total_entries += P
             _, _, q = select_hits(raw, cfg.volumes[pk[0]], cfg.num_time_steps,
-                                  threshold_adc, thresh)
+                                  sensor.get(pk), thresh)
             kept_charge += float(np.abs(q).sum())
             kept_entries += len(q)
 
@@ -129,7 +130,6 @@ def analyze_adc_threshold(response_signals, cfg, thresholds):
     Works on sparse output directly when available (pixel), falls back
     to dense for wire.  For each threshold, measure how much signal is lost.
     """
-    from tools.output import to_sparse
 
     sparse = to_sparse(response_signals, cfg, threshold_adc=0.0)
 
@@ -301,7 +301,8 @@ def main():
 
         if do_corr:
             corr_results = analyze_corr_threshold(
-                track_hits_raw, sim.config, corr_thresholds, args.threshold_adc)
+                track_hits_raw, sim.config, corr_thresholds,
+                to_sparse(response_signals, sim.config, threshold_adc=args.threshold_adc))
             if all_corr is None:
                 all_corr = [{k: 0.0 for k in r} for r in corr_results]
                 for j, r in enumerate(corr_results):
