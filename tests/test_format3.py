@@ -5,7 +5,8 @@ import h5py
 import numpy as np
 import pytest
 
-from production.load import load_hits3, load_step3, load_step_deposit
+from production.load import (group_tracks, load_event_steps, load_hits, load_step,
+                             load_step_deposit)
 from production.save import (encode_hits, group_runs, save_event_hits,
                              save_event_step_deposit, select_hits)
 from tools.loader import StepFile, build_deposit_data, compute_group_ids
@@ -34,7 +35,7 @@ def test_step_roundtrip_and_volumes(tmp_path):
     pos = np.stack([x, x * 0 + 1., x * 0 + 2.], 1)
     p = str(tmp_path / 's.h5')
     write_step(p, pos, [0] * 5 + [3] * 2)
-    s = load_step3(p, 0)
+    s = load_step(p, 0)
     assert s['positions_mm'].dtype == np.float32
     with StepFile(p) as sf:
         assert sf.n_events == 1
@@ -92,7 +93,7 @@ def test_hits_roundtrip(tmp_path, readout):
     with h5py.File(p, 'w') as f:
         save_event_hits(f, 'entry_000000', {(0, 0): enc}, 0, T / 16, cfg, 7,
                         {'job_id': 0, 'job_event': 7})
-    got = load_hits3(p, 'entry_000000')[(0, cfg.plane_names[0][0])]
+    got = load_hits(p, 0)[(0, cfg.plane_names[0][0])]
     o = np.argsort(gid, kind='stable')
     assert np.array_equal(got['group'], gid[o])
     for k in names:
@@ -180,8 +181,33 @@ def test_step_deposit(tmp_path):
         save_event_step_deposit(f, 'entry_000000', dep, 0, 1009,
                                 {'job_id': 1, 'job_event': 9})
         assert f['entry_000000'].attrs['event_id'] == 1009
-    d = load_step_deposit(p, 'entry_000000')[0]
+    attrs, d = load_step_deposit(p, 0)
+    d = d[0]
+    assert attrs['event_id'] == 1009
     assert d['step_index'].tolist() == [2, 3, 7, 9]
     assert d['group'].tolist() == [1, 1, 2, 3]
     assert d['charge'].tolist() == [1.5, 2, 3, 4] and d['photons'][3] == 1e6
     assert d['in_window'].tolist() == [7, 3, 0, 1]
+
+
+def test_event_steps_follow_source_index(tmp_path):
+    # two step files; entry 1 of the merged step_deposit is event 0 of the second
+    paths = [str(tmp_path / f's{i}.h5') for i in range(2)]
+    x = np.array([-0.9, -0.6, -0.3, -0.1])
+    for i, p in enumerate(paths):
+        write_step(p, np.stack([x, x * 0 + i, x * 0], 1), [4, 4, 7, 7])
+    vol = SimpleNamespace(n_actual=4, group_ids=np.array([1, 2, 2, 3]),
+                          charge=np.ones(4, 'f4'), photons=np.ones(4, 'f4'))
+    dep = SimpleNamespace(volumes=(vol,), original_indices=(np.arange(4),),
+                          in_window=(np.zeros(4, 'u1'),))
+    d = str(tmp_path / 'd.h5')
+    with h5py.File(d, 'w') as f:
+        f.create_group('config').create_dataset(
+            'source_files', data=np.array(paths, dtype=h5py.string_dtype()))
+        for e in range(2):
+            save_event_step_deposit(f, f'entry_{e:06d}', dep, 0, e, {'source_index': e})
+    for e in range(2):
+        v = load_event_steps(d, e)[0]
+        assert (v['positions_mm'][:, 1] == e).all()
+        assert v['group'].tolist() == [1, 2, 2, 3]
+    assert group_tracks(load_event_steps(d, 1))[0].tolist() == [-1, 4, 4, 7]

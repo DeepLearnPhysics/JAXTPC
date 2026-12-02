@@ -229,12 +229,15 @@ Threaded save architecture: reader prefetch threads load and group the next even
 
 ### Loading production output
 ```python
-from production.load import build_viz_config, load_event_sensor, load_step3, load_step_deposit, load_hits3
+from production.load import (output_paths, build_viz_config, load_event_sensor,
+                             load_event_steps, load_hits, group_tracks)
 
-viz_config = build_viz_config(sensor_path)
-signals, attrs, pedestals = load_event_sensor(sensor_path, 0, as_sparse=True)
-depo = load_step_deposit(step_deposit_path, 'entry_000000')   # {volume: step_index, charge, photons, group, in_window}
-hits = load_hits3(hits_path, 'entry_000000')                  # {(volume, plane): coordinates, group, charge}
+paths = output_paths('output/', 'sim', 'run0')                 # {sensor, hits, step_deposit}
+viz_config = build_viz_config(paths['sensor'])
+signals, attrs, pedestals = load_event_sensor(paths['sensor'], 0, as_sparse=True)
+steps = load_event_steps(paths['step_deposit'], 0)  # per volume: step columns + charge, photons, group, in_window
+hits = load_hits(paths['hits'], 0)                  # {(volume, plane): coordinates, group, charge}
+g2t = group_tracks(steps)                           # per volume: track_id of each group (1-based)
 ```
 
 ### Tests
@@ -254,7 +257,7 @@ All tests run CPU-only on synthetic data. Markers: `slow` (kernel-dependent inte
 ### Interactive viewer / GIF export
 ```bash
 python3 viewer/serve_viewer.py output/ --open               # browser viewer
-python3 viewer/export_gif.py output/step/sim_step_0000.h5 --event 0
+python3 viewer/export_gif.py output/step_deposit/sim_step_deposit_run0.h5 --event 0
 ```
 
 ## Key Technical Patterns

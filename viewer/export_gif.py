@@ -1,27 +1,24 @@
 #!/usr/bin/env python3
-"""Generate a rotating 3D GIF/MP4 of JAXTPC segments cycling through color modes.
+"""Generate a rotating 3D GIF/MP4 of the steps of one JAXTPC entry.
 
-Reads production step HDF5 files directly and renders with matplotlib.
-One full 360° rotation synchronized with dE → Track → PDG → Ancestor → Interaction.
+Reads a step_deposit file (and the edep-sim step files it names) and renders
+the steps inside the volumes with matplotlib. One full 360° rotation
+synchronized with the color modes dE → Track ID (the step file's track_id).
 
 Usage:
-    python3 viewer/export_gif.py path/to/sim_step_0000.h5 --event 0
-    python3 viewer/export_gif.py path/to/sim_step_0000.h5 -e 0 -o rotate.mp4 --fps 30
-    python3 viewer/export_gif.py path/to/sim_step_0000.h5 -e 0 --volume 0 --max-points 50000
+    python3 viewer/export_gif.py out/step_deposit/sim_step_deposit_X.h5 --event 0
+    python3 viewer/export_gif.py sim_step_deposit_X.h5 -e 0 -o rotate.mp4 --fps 30
+    python3 viewer/export_gif.py sim_step_deposit_X.h5 -e 0 --volume 0 --max-points 50000
+    python3 viewer/export_gif.py sim_step_deposit_X.h5 -e 0 --step job0_step.h5 job1_step.h5
 """
 
 import argparse
 import os
 import sys
 import numpy as np
-import h5py
 
-# Register blosc/zstd/lz4 HDF5 filters so step output written with the
-# default run_batch codec (blosc-zstd) is readable. No-op if absent.
-try:
-    import hdf5plugin  # noqa: F401
-except ImportError:
-    pass
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from production.load import load_event_steps  # noqa: E402  (also registers hdf5plugin)
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.animation import FuncAnimation, PillowWriter
@@ -98,140 +95,13 @@ def categorical_colors(ids, alpha=0.7):
 
 # ── Data loading ─────────────────────────────────────────────────
 
-def _default_labl_path(step_path):
-    """Auto-locate the labl file alongside step, if any.
-
-    Looks first for sibling layout (..../step/{ds}_step_NNNN.h5 ->
-    ..../labl/{ds}_labl_NNNN.h5), then for a flat layout where files
-    share a directory.
-    """
-    base = os.path.basename(step_path)
-    for old_pat, new_pat in [('_step_', '_labl_')]:
-        if old_pat not in base:
-            continue
-        labl_base = base.replace(old_pat, new_pat)
-        parent = os.path.dirname(step_path)
-        # Sibling subdir layout
-        sibling = os.path.normpath(os.path.join(parent, '..', 'labl', labl_base))
-        if os.path.isfile(sibling):
-            return sibling
-        # Flat layout
-        flat = os.path.join(parent, labl_base)
-        if os.path.isfile(flat):
-            return flat
-    return None
-
-
-def _per_deposit_labels(labl_vol_group, n):
-    """Resolve per-deposit (track, pdg, ancestor, interaction) from a
-    labl volume group containing deposit_to_track + per-track table.
-
-    Returns a dict of (n,) int32 arrays, zero-filled for unmapped tracks.
-    """
-    if 'deposit_to_track' not in labl_vol_group:
-        return None
-    seg_to_trk = labl_vol_group['deposit_to_track'][:].astype(np.int32)
-    track_ids = labl_vol_group['track_ids'][:].astype(np.int32) \
-        if 'track_ids' in labl_vol_group else np.array([], dtype=np.int32)
-    if track_ids.size == 0:
-        return {
-            'track_ids': seg_to_trk,
-            'pdg': np.zeros(n, dtype=np.int32),
-            'ancestor_ids': np.zeros(n, dtype=np.int32),
-            'interaction_ids': np.zeros(n, dtype=np.int32),
-        }
-    # Build track_id -> row index map and broadcast per-track columns.
-    tid_to_row = {int(t): r for r, t in enumerate(track_ids)}
-    rows = np.array([tid_to_row.get(int(t), -1) for t in seg_to_trk],
-                    dtype=np.int64)
-    valid = rows >= 0
-
-    def gather(col):
-        out = np.zeros(n, dtype=np.int32)
-        if col not in labl_vol_group:
-            return out
-        arr = labl_vol_group[col][:].astype(np.int32)
-        out[valid] = arr[rows[valid]]
-        return out
-
-    return {
-        'track_ids': seg_to_trk,
-        'pdg': gather('track_pdg'),
-        'ancestor_ids': gather('track_ancestor'),
-        'interaction_ids': gather('track_interaction'),
-    }
-
-
-def _find_entry(f, idx):
-    """entry_NNNNNN (format 2) or event_NNN (format 1); see production/entries.py."""
-    for k in (f'entry_{idx:06d}', f'event_{idx:03d}'):
-        if k in f:
-            return k
-    raise KeyError(f'no entry {idx} in {f.filename}')
-
-
-def load_step_data(step_path, event_idx, labl_path=None):
-    """Load 3D deposits from step, joined with per-track labels from labl
-    if available. ``labl_path=None`` triggers auto-detection."""
-    if labl_path is None:
-        labl_path = _default_labl_path(step_path)
-    has_labl = labl_path is not None and os.path.isfile(labl_path)
-
-    with h5py.File(step_path, 'r') as f:
-        event_key = _find_entry(f, event_idx)
-        evt = f[event_key]
-        n_volumes = int(evt.attrs.get('n_volumes', 2))
-
-        labl_evt = None
-        labl_file = None
-        if has_labl:
-            labl_file = h5py.File(labl_path, 'r')
-            if event_key in labl_file:
-                labl_evt = labl_file[event_key]
-
-        try:
-            volumes = []
-            for v in range(n_volumes):
-                vg_key = f'volume_{v}'
-                if vg_key not in evt:
-                    volumes.append(None)
-                    continue
-
-                vg = evt[vg_key]
-                n = int(vg.attrs['n_actual'])
-                if n == 0:
-                    volumes.append(None)
-                    continue
-
-                pos_step = float(vg.attrs['pos_step_mm'])
-                origin = np.array([vg.attrs['pos_origin_x'],
-                                   vg.attrs['pos_origin_y'],
-                                   vg.attrs['pos_origin_z']])
-                positions = vg['positions'][:].astype(np.float32) * pos_step + origin
-
-                labels = None
-                if labl_evt is not None and vg_key in labl_evt:
-                    labels = _per_deposit_labels(labl_evt[vg_key], n)
-                if labels is None:
-                    labels = {
-                        'track_ids': np.zeros(n, dtype=np.int32),
-                        'pdg': np.zeros(n, dtype=np.int32),
-                        'ancestor_ids': np.zeros(n, dtype=np.int32),
-                        'interaction_ids': np.zeros(n, dtype=np.int32),
-                    }
-
-                vol = {
-                    'positions_mm': positions,
-                    'de': vg['de'][:].astype(np.float32),
-                    **labels,
-                    'n': n,
-                }
-                volumes.append(vol)
-        finally:
-            if labl_file is not None:
-                labl_file.close()
-
-    return volumes, has_labl
+def load_volumes(step_deposit_path, event_idx, step_files=None):
+    """Per volume the steps of one entry (None for an empty volume): positions
+    in mm, de and the step file's track_id."""
+    return [None if len(v['de']) == 0 else
+            {'positions_mm': v['positions_mm'], 'de': v['de'],
+             'track_ids': v['track_id'].astype(np.int32)}
+            for v in load_event_steps(step_deposit_path, event_idx, step_files)]
 
 
 def merge_volumes(volumes, vol_idx=None):
@@ -245,8 +115,7 @@ def merge_volumes(volumes, vol_idx=None):
         sys.exit("No deposits found in selected volumes.")
 
     return {k: np.concatenate([v[k] for v in vols])
-            for k in ('positions_mm', 'de', 'track_ids', 'pdg',
-                      'ancestor_ids', 'interaction_ids')}
+            for k in ('positions_mm', 'de', 'track_ids')}
 
 
 def subsample(data, max_points):
@@ -273,9 +142,6 @@ def subsample(data, max_points):
 COLOR_MODES = [
     ('Energy Deposit', 'de'),
     ('Track ID', 'track_ids'),
-    ('PDG', 'pdg'),
-    ('Ancestor ID', 'ancestor_ids'),
-    ('Interaction ID', 'interaction_ids'),
 ]
 
 
@@ -324,11 +190,9 @@ def compute_sizes(emph_factor, base=1.5, scale=4.0):
 # ── Rendering ────────────────────────────────────────────────────
 
 def make_gif(data, output, fps=30, duration=12.0, rotations=1, dpi=200,
-             size=(1080, 1080), light=False, emph_pow=5.0, emph_amt=0.75,
-             color_modes=None):
-    """Render rotating 3D GIF cycling through color modes."""
-    if color_modes is None:
-        color_modes = COLOR_MODES
+             size=(1080, 1080), light=False, emph_pow=5.0, emph_amt=0.75):
+    """Render rotating 3D GIF cycling through the color modes."""
+    color_modes = COLOR_MODES
     total_duration = duration * rotations
     n_frames = int(fps * total_duration)
     n_modes = len(color_modes)
@@ -423,17 +287,9 @@ def make_gif(data, output, fps=30, duration=12.0, rotations=1, dpi=200,
 
     anim = FuncAnimation(fig, update, frames=n_frames, blit=False, interval=1000/fps)
 
-    if ext == '.gif':
-        anim.save(output, writer=PillowWriter(fps=fps), dpi=dpi)
-    elif ext in ('.mp4', '.webm'):
-        try:
-            from matplotlib.animation import FFMpegWriter
-            writer = FFMpegWriter(fps=fps, bitrate=2000)
-            anim.save(output, writer=writer, dpi=dpi)
-        except Exception as e:
-            print(f"\nFFMpeg failed ({e}), falling back to GIF...")
-            output = output.rsplit('.', 1)[0] + '.gif'
-            anim.save(output, writer=PillowWriter(fps=fps), dpi=dpi)
+    if ext in ('.mp4', '.webm'):
+        from matplotlib.animation import FFMpegWriter
+        anim.save(output, writer=FFMpegWriter(fps=fps, bitrate=2000), dpi=dpi)
     else:
         anim.save(output, writer=PillowWriter(fps=fps), dpi=dpi)
 
@@ -451,9 +307,9 @@ def make_gif(data, output, fps=30, duration=12.0, rotations=1, dpi=200,
 def main():
     parser = argparse.ArgumentParser(
         description='Generate rotating 3D GIF of JAXTPC energy deposits')
-    parser.add_argument('step_file', help='Path to *_step_*.h5 file')
+    parser.add_argument('step_deposit', help='Path to a *_step_deposit_*.h5 file')
     parser.add_argument('--event', '-e', type=int, default=0,
-                        help='Event index (default: 0)')
+                        help='Entry of the step_deposit file (default: 0)')
     parser.add_argument('--volume', '-v', type=int, default=None,
                         help='Volume index (default: all)')
     parser.add_argument('--output', '-o', default='jaxtpc_3d.gif',
@@ -476,31 +332,23 @@ def main():
                         help='dE emphasis amount 0-1 (default: 0.75)')
     parser.add_argument('--light', action='store_true',
                         help='Use light background')
-    parser.add_argument('--labl', default=None,
-                        help='Path to *_labl_*.h5 (auto-detected next to '
-                             'step by default; categorical color modes are '
-                             'skipped if labl is unavailable).')
+    parser.add_argument('--step', nargs='+', default=None,
+                        help='The edep-sim step files of the run, in input order '
+                             '(default: config/source_files of step_deposit)')
     args = parser.parse_args()
 
-    if not os.path.isfile(args.step_file):
-        sys.exit(f"Error: {args.step_file} not found")
-
-    print(f"Loading {args.step_file} event {args.event}...")
-    volumes, has_labl = load_step_data(args.step_file, args.event,
-                                       labl_path=args.labl)
-    if not has_labl:
-        print("  Note: no labl file found — only the dE color mode will render.")
+    print(f"Loading {args.step_deposit} entry {args.event}...")
+    volumes = load_volumes(args.step_deposit, args.event, args.step)
     data = merge_volumes(volumes, args.volume)
     n_orig = len(data['de'])
     data = subsample(data, args.max_points)
     if len(data['de']) < n_orig:
         print(f"  Subsampled {n_orig:,} → {len(data['de']):,} points")
 
-    color_modes = COLOR_MODES if has_labl else [COLOR_MODES[0]]
     make_gif(data, args.output, fps=args.fps, duration=args.duration,
              rotations=args.rotations, dpi=args.dpi, size=tuple(args.size),
              emph_pow=args.emph_pow, emph_amt=args.emph_amt,
-             light=args.light, color_modes=color_modes)
+             light=args.light)
 
 
 if __name__ == '__main__':

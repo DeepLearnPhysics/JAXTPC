@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """JAXTPC Viewer — local file server with HTTP Range support.
 
-Serves production HDF5 files + the viewer frontend. Files are matched
-by dataset_name (embedded in filenames as {dataset}_{kind}_{batch}.h5).
-
-Supports both flat directories and step/hits/sensor subdirectory layouts.
+Serves one run_batch output (sensor, hits and step_deposit files named
+{dataset}_{role}_{name}.h5, flat or in role subdirectories) + the viewer
+frontend. The steps are in the edep-sim step files the run read: those named in
+step_deposit's config/source_files, or --step (in the same order). An optional
+GOOP optical file ({dataset}_sensor_optical_{name}.h5) is served as 'optical'.
 
 Usage:
     python3 viewer/serve_viewer.py production_run/
-    python3 viewer/serve_viewer.py production_run/ --dataset myrun
-    python3 viewer/serve_viewer.py production_run/ --port 9000 --open
+    python3 viewer/serve_viewer.py production_run/ --dataset sim_wire --port 9000 --open
+    python3 viewer/serve_viewer.py jaxtpc_wire/ --step job0_step.h5 job1_step.h5
 """
 
 import os
@@ -22,110 +23,74 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 from socketserver import ThreadingMixIn
 from glob import glob
 
-KINDS = ('step', 'hits', 'sensor')
-OPTIONAL_KINDS = ('labl', 'sensor_optical', 'optical')
+import h5py
 
-# sensor_optical → optical in the manifest (GOOP PMT readout stored separately
-# from JAXTPC TPC wire readout but served under the same 'optical' key).
-KIND_ALIASES = {'sensor_optical': 'optical'}
+ROLES = ('sensor', 'hits', 'step_deposit')
+# Longest first, so sensor_optical is not read as sensor.
+_ANY_ROLE = '|'.join(sorted(ROLES + ('sensor_optical',), key=len, reverse=True))
 
 
 # ── File discovery ──────────────────────────────────────────────
 
-def find_h5_files(prod_dir):
-    """Find all *_{kind}_*.h5 files, searching both flat and subdirectory layouts."""
-    found = {}  # kind -> [abspath, ...]
-    for kind in KINDS + OPTIONAL_KINDS:
-        files = []
-        # Subdirectory layout: prod_dir/step/*.h5
-        sub = os.path.join(prod_dir, kind)
-        if os.path.isdir(sub):
-            files += glob(os.path.join(sub, f'*_{kind}_*.h5'))
-        # Flat layout: prod_dir/*_step_*.h5
-        files += glob(os.path.join(prod_dir, f'*_{kind}_*.h5'))
-        # Deduplicate and filter
-        files = sorted(set(os.path.abspath(f) for f in files))
-        files = [f for f in files if '_lzf' not in f]
-        if files:
-            canonical = KIND_ALIASES.get(kind, kind)
-            found[canonical] = files
-    return found
+def parse_name(filename):
+    """(dataset, role, name) of '{dataset}_{role}_{name}.h5', or None."""
+    m = re.match(rf'^(.+?)_({_ANY_ROLE})_(.+)\.h5$', os.path.basename(filename))
+    return m.groups() if m else None
 
 
-def extract_dataset(filename):
-    """Extract dataset name from '{dataset}_{kind}_{batch}.h5'."""
-    base = os.path.basename(filename)
-    for kind in KINDS + OPTIONAL_KINDS:
-        m = re.match(rf'^(.+)_{kind}_\d+\.h5$', base)
-        if m:
-            return m.group(1)
-    return None
+def discover_runs(prod_dir):
+    """{(dataset, name): {role: path}}, from the flat layout (prod_dir/*.h5)
+    and role subdirectories (prod_dir/hits/*.h5)."""
+    files = glob(os.path.join(prod_dir, '*.h5'))
+    for role in ROLES + ('sensor_optical',):
+        files += glob(os.path.join(prod_dir, role, '*.h5'))
+    runs = {}
+    for f in sorted(set(os.path.abspath(f) for f in files)):
+        parsed = parse_name(f)
+        if parsed:
+            ds, role, name = parsed
+            runs.setdefault((ds, name), {})[role] = f
+    return runs
 
 
-def discover_datasets(prod_dir):
-    """Return {dataset_name: {kind: filepath, ...}} for all complete datasets."""
-    all_files = find_h5_files(prod_dir)
-    # Group by dataset name
-    datasets = {}
-    for kind, files in all_files.items():
-        for f in files:
-            ds = extract_dataset(f)
-            if ds:
-                datasets.setdefault(ds, {})[kind] = f
-    return datasets
-
-
-def select_dataset(prod_dir, requested=None):
-    """Select a dataset and return its manifest dict."""
-    datasets = discover_datasets(prod_dir)
-
-    if not datasets:
-        sys.exit(f"Error: no HDF5 files matching *_{{step,hits,sensor}}_*.h5 found in {prod_dir}")
-
-    if requested:
-        if requested not in datasets:
-            available = ', '.join(sorted(datasets.keys()))
-            sys.exit(f"Error: dataset '{requested}' not found. Available: {available}")
-        ds = requested
-    elif len(datasets) == 1:
-        ds = next(iter(datasets))
-    else:
-        # Multiple datasets — pick the one with all three required kinds
-        complete = {k: v for k, v in datasets.items() if all(kind in v for kind in KINDS)}
-        if len(complete) == 1:
-            ds = next(iter(complete))
-        else:
-            candidates = complete or datasets
-            print(f"Multiple datasets found in {prod_dir}:")
-            for name, kinds in sorted(candidates.items()):
-                labels = ', '.join(sorted(kinds.keys()))
-                print(f"  {name}  ({labels})")
-            sys.exit("Use --dataset <name> to select one.")
-
-    info = datasets[ds]
-    # Pixel readout: sensor is optional (derivable from inst).
-    # Wire readout: all three files required.
-    required = list(KINDS)
-    if 'hits' in info:
-        import h5py
-        hits_path = info['hits']
-        with h5py.File(hits_path, 'r') as f:
-            nw = f['config/num_wires'][:]
-            if nw.size > 0 and int(nw.ravel()[0]) == 0:
-                required = [k for k in required if k != 'sensor']
-    missing = [k for k in required if k not in info]
+def select_run(prod_dir, dataset=None, step_paths=None):
+    """The files of one run: {role: path} plus 'steps' (the step files)."""
+    runs = {k: v for k, v in discover_runs(prod_dir).items()
+            if (dataset is None or k[0] == dataset) and all(r in v for r in ROLES)}
+    if len(runs) != 1:
+        found = ', '.join(f'{d} {n}' for d, n in sorted(runs)) or 'none'
+        sys.exit(f"Error: need exactly one run with sensor, hits and step_deposit "
+                 f"files in {prod_dir} (found: {found}); use --dataset")
+    (ds, name), info = next(iter(runs.items()))
+    if step_paths is None:
+        with h5py.File(info['step_deposit'], 'r') as f:
+            step_paths = [s.decode() for s in f['config/source_files'][()]]
+    missing = [p for p in step_paths if not os.path.isfile(p)]
     if missing:
-        sys.exit(f"Error: dataset '{ds}' missing {', '.join(missing)} files")
+        sys.exit(f"Error: step files not found: {missing}; pass them with --step")
+    info['steps'] = [os.path.abspath(p) for p in step_paths]
+    return f'{ds} {name}', info
 
-    return ds, info
 
+def build_manifest(prod_dir, info):
+    """(manifest, files): the URL path of each role ('steps': a list, in
+    source_index order), and the file served at each URL path. Files outside
+    prod_dir are served under ext/."""
+    manifest, files = {}, {}
 
-def build_manifest(prod_dir, file_map):
-    """Convert absolute paths to relative paths for the manifest."""
-    manifest = {}
-    for kind, abspath in file_map.items():
-        manifest[kind] = os.path.relpath(abspath, prod_dir)
-    return manifest
+    def url(key, path):
+        rel = os.path.relpath(path, prod_dir)
+        if rel.startswith('..'):
+            rel = f'ext/{key}/{os.path.basename(path)}'
+        files[rel] = path
+        return rel
+
+    for role, path in info.items():
+        if role == 'steps':
+            manifest['steps'] = [url(f'step{i}', p) for i, p in enumerate(path)]
+        else:
+            manifest['optical' if role == 'sensor_optical' else role] = url(role, path)
+    return manifest, files
 
 
 # ── HTTP server ─────────────────────────────────────────────────
@@ -134,6 +99,7 @@ class RangeHandler(SimpleHTTPRequestHandler):
     base_dir = None
     project_dir = None
     manifest = None
+    files = {}
 
     STATIC_FILES = {
         '/viewer.js':      ('viewer.js', 'application/javascript'),
@@ -214,6 +180,8 @@ class RangeHandler(SimpleHTTPRequestHandler):
         clean = self.path.split('?')[0].lstrip('/')
         if not clean:
             return None
+        if clean in self.files:
+            return self.files[clean]
         real = os.path.normpath(os.path.join(self.base_dir, clean))
         if not real.startswith(self.base_dir) or not os.path.isfile(real):
             return None
@@ -242,7 +210,11 @@ def main():
     parser = argparse.ArgumentParser(
         description='JAXTPC Viewer — serve production data for browser visualization')
     parser.add_argument('data_dir', help='Directory containing production HDF5 files')
-    parser.add_argument('--dataset', '-d', help='Dataset name (auto-detected if only one)')
+    parser.add_argument('--dataset', '-d', help='Dataset name (needed when the '
+                        'directory has several runs)')
+    parser.add_argument('--step', nargs='+', default=None,
+                        help='The edep-sim step files of the run, in input order '
+                             '(default: config/source_files of step_deposit)')
     parser.add_argument('--port', '-p', type=int, default=8765)
     parser.add_argument('--open', '-o', action='store_true',
                         help='Open browser automatically')
@@ -253,19 +225,20 @@ def main():
         sys.exit(f"Error: {prod_dir} is not a directory")
     project_dir = os.path.dirname(os.path.abspath(__file__))
 
-    dataset_name, file_map = select_dataset(prod_dir, args.dataset)
-    manifest = build_manifest(prod_dir, file_map)
+    run_name, info = select_run(prod_dir, args.dataset, args.step)
+    manifest, files = build_manifest(prod_dir, info)
 
     print(f"=== JAXTPC Viewer ===")
-    print(f"Dataset: {dataset_name}")
-    for k, v in sorted(manifest.items()):
-        sz = os.path.getsize(os.path.join(prod_dir, v))
+    print(f"Run: {run_name}")
+    for rel, path in sorted(files.items()):
+        sz = os.path.getsize(path)
         label = f'{sz/1e9:.2f} GB' if sz > 1e8 else f'{sz/1e6:.1f} MB'
-        print(f"  {k:8s}  {v}  ({label})")
+        print(f"  {rel}  ({label})")
 
     RangeHandler.base_dir = prod_dir
     RangeHandler.project_dir = project_dir
     RangeHandler.manifest = manifest
+    RangeHandler.files = files
 
     url = f'http://127.0.0.1:{args.port}/'
 

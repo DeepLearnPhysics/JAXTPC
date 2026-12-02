@@ -1,42 +1,31 @@
 """
-Production HDF5 load functions.
+Production HDF5 readers.
 
-Reads simulation output from the three file types produced by
-``run_batch.py`` (canonical names):
-    sensor — sparse thresholded raw readout
-    step   — 3D truth energy deposits (per-volume)
-    hits   — per-particle charge attribution at sensor elements
+Reads the files ``run_batch.py`` writes from edep-sim step files (see
+docs/production/data-formats.md):
+    sensor        sparse thresholded readout
+    hits          per plane, the cells of each group and their charge
+    step_deposit  per volume, the step rows inside it, charge, photons, groups
+together with the step files themselves. An entry's step event is entry
+``source_event_idx`` of step file ``config/source_files[source_index]``.
 """
 
 import os
-import numpy as np
-import h5py
 from collections import namedtuple
 
+import h5py
+import hdf5plugin  # noqa: F401  (blosc/zstd/lz4 filters of run_batch --codec)
+import numpy as np
+
 from production.entries import entry_key, entry_keys  # noqa: F401 (re-exported)
-
-# Register blosc/zstd/lz4 HDF5 filters so output written with run_batch
-# --codec (default blosc-zstd) is transparently readable. No-op if absent.
-try:
-    import hdf5plugin  # noqa: F401
-except ImportError:
-    pass
+from tools.loader import StepFile
 
 
-_PLANE_LABELS = {0: 'U', 1: 'V', 2: 'Y'}
-
-
-# =============================================================================
-# File paths
-# =============================================================================
-
-def get_file_paths(production_dir, dataset, file_index):
-    """Return (sensor_path, step_path, hits_path) for a given batch file."""
-    return tuple(
-        os.path.join(production_dir, stem,
-                     f'{dataset}_{stem}_{file_index:04d}.h5')
-        for stem in ('sensor', 'step', 'hits')
-    )
+def output_paths(production_dir, dataset, name):
+    """{role: path} of the sensor, hits and step_deposit files of one run
+    (``run_batch --dataset DATASET --merge-output NAME``)."""
+    return {r: os.path.join(production_dir, r, f'{dataset}_{r}_{name}.h5')
+            for r in ('sensor', 'hits', 'step_deposit')}
 
 
 # =============================================================================
@@ -50,562 +39,128 @@ _ConfigMin = namedtuple('_ConfigMin', [
     'plane_names'])
 
 
-def load_config(sensor_path):
-    """Load production metadata from a response file.
-
-    Returns a dict with all config attributes plus 'num_wires_arr'.
-    """
-    with h5py.File(sensor_path, 'r') as f:
+def load_config(path):
+    """Config attributes of a production file, plus 'num_wires_arr' and
+    'source_files'."""
+    with h5py.File(path, 'r') as f:
         cfg = f['config']
         meta = dict(cfg.attrs)
         meta['num_wires_arr'] = cfg['num_wires'][:]
+        meta['source_files'] = [s.decode() for s in cfg['source_files'][()]]
     return meta
 
 
-def build_viz_config(sensor_path):
-    """Build a minimal config object for visualization functions.
-
-    Only requires the response file — no YAML or generate_detector needed.
-    """
-    meta = load_config(sensor_path)
-    readout_type = meta.get('readout_type', 'wire')
+def build_viz_config(path):
+    """A minimal config object for the visualization functions, from the
+    file's config alone (no YAML or generate_detector)."""
+    meta = load_config(path)
     nw = meta['num_wires_arr']
-    n_vol = nw.shape[0]
-    n_planes = nw.shape[1]
+    wire = meta['readout_type'] == 'wire'
     volumes = tuple(
-        _VolGeomMin(
-            num_wires=tuple(int(nw[v, p]) for p in range(n_planes)),
-            n_planes=int(np.sum(nw[v] > 0)),
-        )
-        for v in range(n_vol)
-    )
-    _PLANE_LABELS = ('U', 'V', 'Y')
-    plane_names = tuple(
-        ('Pixel',) if readout_type == 'pixel'
-        else tuple(_PLANE_LABELS[:vol.n_planes])
-        for vol in volumes)
+        _VolGeomMin(num_wires=tuple(int(x) for x in nw[v]),
+                    n_planes=int(np.sum(nw[v] > 0)))
+        for v in range(nw.shape[0]))
+    plane_names = tuple(('U', 'V', 'Y')[:vol.n_planes] if wire else ('Pixel',)
+                        for vol in volumes)
     return _ConfigMin(
         volumes=volumes,
-        n_volumes=n_vol,
+        n_volumes=nw.shape[0],
         num_time_steps=int(meta['num_time_steps']),
         time_step_us=float(meta['time_step_us']),
-        electrons_per_adc=float(meta.get('electrons_per_adc', np.nan)),
+        electrons_per_adc=float(meta['electrons_per_adc']) if wire else None,
         plane_names=plane_names,
     )
 
 
 # =============================================================================
-# Response loading
+# Sensor
 # =============================================================================
 
+def _cells(g, names):
+    """Delta-decoded coordinates of one sensor plane: coord_start + cumsum."""
+    return [int(g.attrs[f'{c}_start']) + np.cumsum(g[f'delta_{c}'][()]).astype(np.int32)
+            for c in names]
+
+
 def load_event_sensor(sensor_path, event_idx, as_sparse=False):
-    """Load one event's response signals.
+    """One entry's sensor readout.
 
-    Automatically detects wire (2D) vs pixel (3D) format, and
-    uint16 (digitized) vs float32.
-
-    Values are returned **as stored**, untransformed: digitized data is raw ADC
-    (``uint16``, = pedestal + signal) and non-digitized data is float signal.
-    When ``pedestals`` is returned (digitized), subtract it from the 1-D
-    ``values`` for a signed display.
+    Values are returned **as stored**: digitized wire data is raw ADC
+    (``uint16`` = pedestal + signal; subtract ``pedestals[(v, p)]``),
+    non-digitized wire data float32, pixel data int32 (config ``pixel_units``).
 
     Parameters
     ----------
     as_sparse : bool
-        If True, return the on-disk sparse representation directly (active
-        coordinates + values) without materializing a dense canvas — the right
-        choice for visualization (``visualize_wire_signals(..., sparse=True)``
-        scatters it). **Required** for pixel readout and for digitized wire
-        data (a dense raw-ADC array is a pedestal footgun and a dense pixel grid
-        is enormous); the dense path is only for non-digitized wire.
+        True: the stored cells, {(vol, plane): {'wire', 'time', 'values'}} (wire)
+        or {'py', 'pz', 'time', 'values'} (pixel). False: dense
+        (num_wires, num_time) float arrays, for non-digitized wire only (a dense
+        raw-ADC array has a pedestal-offset background, a dense pixel grid is
+        enormous); raises otherwise.
 
     Returns
     -------
     signals : dict
-        as_sparse=False: {(vol, plane): (num_wires, num_time) float ndarray},
-            non-digitized wire only. **Raises** for pixel or digitized data.
-        as_sparse=True:
-            Wire:  {(vol, plane): {'wire', 'time', 'values'}}  (values = raw ADC
-                   if digitized, else float signal)
-            Pixel: {(vol, plane): {'py', 'pz', 'time', 'values'}}
     event_attrs : dict
-    pedestals : dict or None
-        {(vol, plane): pedestal} when digitized (subtract from ``values`` for
-        signal), else None.
+    pedestals : {(vol, plane): int} if digitized, else None
     """
     with h5py.File(sensor_path, 'r') as f:
-        cfg_grp = f['config']
-        num_time_steps = int(cfg_grp.attrs['num_time_steps'])
-        num_wires_arr = cfg_grp['num_wires'][:]
-        n_vol = num_wires_arr.shape[0]
-        n_planes = num_wires_arr.shape[1]
-
+        c = f['config']
+        num_time = int(c.attrs['num_time_steps'])
+        num_wires = c['num_wires'][:]
+        pixel = c.attrs['readout_type'] == 'pixel'
+        digitized = 'pedestals' in c
+        if not as_sparse and (pixel or digitized):
+            raise ValueError(
+                'pixel and digitized sensor data are sparse only: call '
+                'load_event_sensor(..., as_sparse=True) (and subtract the '
+                'pedestal from the digitized values)')
         evt = f[entry_key(event_idx)]
         event_attrs = dict(evt.attrs)
-
-        dense_signals = {}
-        pedestals = {}
-        digitized = False
-
-        for v in range(n_vol):
-            vol_key = f'volume_{v}'
-            if vol_key not in evt:
-                continue
-
-            # Discover plane labels from HDF5 groups
-            vol_grp = evt[vol_key]
-            for plabel in vol_grp:
-                g = vol_grp[plabel]
-                if not isinstance(g, h5py.Group):
+        signals, pedestals = {}, {}
+        for vk in evt:
+            v = int(vk.split('_')[1])
+            for plane in evt[vk]:
+                g = evt[vk][plane]
+                if 'values' not in g:        # no cell above threshold
                     continue
-
-                # Detect pixel vs wire by presence of delta_py
-                is_pixel = 'delta_py' in g
-
-                if is_pixel:
-                    # Pixel 3D format
-                    if 'n_pixels' not in g.attrs:
-                        continue
-                    py_start = int(g.attrs['py_start'])
-                    pz_start = int(g.attrs['pz_start'])
-                    time_start = int(g.attrs['time_start'])
-
-                    pys = py_start + np.cumsum(g['delta_py'][:]).astype(np.int32)
-                    pzs = pz_start + np.cumsum(g['delta_pz'][:]).astype(np.int32)
-                    times = time_start + np.cumsum(g['delta_time'][:]).astype(np.int32)
-
-                    # Infer pixel grid size from volume_ranges if available
-                    if 'volume_ranges' in cfg_grp:
-                        vr = cfg_grp['volume_ranges'][v]  # (3, 2) in mm
-                        # Assume pixel pitch from range / max pixel index
-                        num_py = int(np.max(pys)) + 1 if len(pys) > 0 else 1
-                        num_pz = int(np.max(pzs)) + 1 if len(pzs) > 0 else 1
-                    else:
-                        num_py = int(np.max(pys)) + 1 if len(pys) > 0 else 1
-                        num_pz = int(np.max(pzs)) + 1 if len(pzs) > 0 else 1
-
-                    values = g['values'][:].astype(np.float32)
-                    valid = ((pys >= 0) & (pys < num_py) &
-                             (pzs >= 0) & (pzs < num_pz) &
-                             (times >= 0) & (times < num_time_steps))
-
-                    # Find plane index from label
-                    p = 0  # pixel volumes have plane_idx=0
-                    # Pixel data is never densified: a dense
-                    # (num_py, num_pz, num_time) array is enormous (e.g.
-                    # 1000x1000x4321). Sparse only.
-                    if not as_sparse:
-                        raise ValueError(
-                            "pixel sensor data cannot be densified — a dense "
-                            "(num_py, num_pz, num_time) array is enormous. Call "
-                            "load_event_sensor(..., as_sparse=True).")
-                    dense_signals[(v, p)] = {
-                        'py': pys[valid], 'pz': pzs[valid],
-                        'time': times[valid], 'values': values[valid],
-                    }
-
-                else:
-                    # Wire 2D format
-                    if 'delta_wire' not in g:
-                        continue
-                    # Find plane index from label
-                    p = {'U': 0, 'V': 1, 'Y': 2}.get(plabel, 0)
-                    nw = int(num_wires_arr[v, p])
-                    if nw == 0:
-                        continue
-
-                    wire_start = int(g.attrs['wire_start'])
-                    time_start = int(g.attrs['time_start'])
-
-                    wires = wire_start + np.cumsum(g['delta_wire'][:]).astype(np.int32)
-                    times = time_start + np.cumsum(g['delta_time'][:]).astype(np.int32)
-                    valid = ((wires >= 0) & (wires < nw) &
-                             (times >= 0) & (times < num_time_steps))
-
-                    raw_values = g['values'][:]
-                    digitized_plane = raw_values.dtype == np.uint16
-                    if digitized_plane:
-                        # Stored as-is: raw ADC (pedestal + signal). The pedestal
-                        # is returned separately; subtract it from the 1-D values
-                        # for a signed display. Not transformed here.
-                        digitized = True
-                        pedestals[(v, p)] = int(g.attrs['pedestal'])
-
-                    if as_sparse:
-                        dense_signals[(v, p)] = {
-                            'wire': wires[valid],
-                            'time': times[valid],
-                            'values': raw_values[valid],
-                        }
-                    elif digitized_plane:
-                        # A dense raw-ADC array is a pedestal footgun: its 0
-                        # background isn't the baseline, so a uniform
-                        # `dense - pedestal` washes it to -pedestal. Refuse to
-                        # build it; the data is sparse, so keep it sparse.
-                        raise ValueError(
-                            "digitized sensor data is sparse raw ADC; a dense "
-                            "array would carry a pedestal-offset footgun. Call "
-                            "load_event_sensor(..., as_sparse=True) and subtract "
-                            "the pedestal from the 1-D values.")
-                    else:
-                        # Non-digitized: float signal, no pedestal -> safe to densify.
-                        dense = np.zeros((nw, num_time_steps), dtype=np.float32)
-                        dense[wires[valid], times[valid]] = raw_values[valid]
-                        dense_signals[(v, p)] = dense
-
-    return dense_signals, event_attrs, pedestals if digitized else None
-
-
-# =============================================================================
-# Segment loading
-# =============================================================================
-
-def load_event_step(step_path, event_idx):
-    """Load one event's 3D truth deposits (per-volume).
-
-    Per the design (see particle-imaging-models/docs/DATASET_DESIGN.md),
-    step holds pure physics only. Group/instance fields live in hits,
-    per-track labels in labl.
-
-    Returns
-    -------
-    volumes : list of dict, one per volume. Each has:
-        positions_mm (N, 3), de (N,), dx (N,), theta (N,), phi (N,),
-        t0_us (N,), charge (N,), photons (N,), n_actual (int).
-    """
-    with h5py.File(step_path, 'r') as f:
-        evt = f[entry_key(event_idx)]
-        n_volumes = int(evt.attrs.get('n_volumes', 2))
-
-        volumes = []
-        for v in range(n_volumes):
-            vg_key = f'volume_{v}'
-            if vg_key not in evt:
-                volumes.append({'n_actual': 0})
-                continue
-
-            vg = evt[vg_key]
-            n = int(vg.attrs['n_actual'])
-
-            if n == 0:
-                volumes.append({'n_actual': 0})
-                continue
-
-            pos_step = float(vg.attrs['pos_step_mm'])
-            origin = np.array([vg.attrs['pos_origin_x'],
-                               vg.attrs['pos_origin_y'],
-                               vg.attrs['pos_origin_z']])
-            positions_mm = vg['positions'][:].astype(np.float32) * pos_step + origin
-
-            vol = {
-                'positions_mm': positions_mm,
-                'de': vg['de'][:].astype(np.float32),
-                'dx': vg['dx'][:].astype(np.float32),
-                'theta': vg['theta'][:].astype(np.float32),
-                'phi': vg['phi'][:].astype(np.float32),
-                't0_us': vg['t0_us'][:].astype(np.float32),
-                'charge': vg['charge'][:].astype(np.float32),
-                'photons': vg['photons'][:].astype(np.float32),
-                'n_actual': n,
-            }
-            volumes.append(vol)
-
-    return volumes
-
-
-# =============================================================================
-# Correspondence loading
-# =============================================================================
-
-def _decode_plane_hits(g, num_time_steps):
-    """Decode one plane's CSR correspondence into flat arrays."""
-    grp_ids = g['group_ids'][:]
-    grp_sizes = g['group_sizes'][:]
-    center_wires = g['center_wires'][:]
-    center_times = g['center_times'][:]
-    peak_charges = g['peak_charges'][:]
-    delta_wires = g['delta_wires'][:]
-    delta_times = g['delta_times'][:]
-    charges_u16 = g['charges_u16'][:]
-
-    group_starts = np.cumsum(grp_sizes) - grp_sizes
-    n_entries = int(grp_sizes.sum())
-
-    pk_flat = np.empty(n_entries, dtype=np.int32)
-    gid_flat = np.empty(n_entries, dtype=np.int32)
-    ch_flat = np.empty(n_entries, dtype=np.float32)
-
-    for i in range(len(grp_ids)):
-        s = int(group_starts[i])
-        sz = int(grp_sizes[i])
-        w = int(center_wires[i]) + delta_wires[s:s + sz].astype(np.int32)
-        t = int(center_times[i]) + delta_times[s:s + sz].astype(np.int32)
-        ch = float(peak_charges[i]) * charges_u16[s:s + sz].astype(np.float32) / 65535.0
-
-        pk_flat[s:s + sz] = w * num_time_steps + t
-        gid_flat[s:s + sz] = grp_ids[i]
-        ch_flat[s:s + sz] = ch
-
-    return pk_flat, gid_flat, ch_flat, n_entries
-
-
-def _decode_plane_hits_pixel(g):
-    """Decode one pixel plane's CSR correspondence into flat arrays."""
-    grp_ids = g['group_ids'][:]
-    grp_sizes = g['group_sizes'][:]
-    center_py = g['center_py'][:]
-    center_pz = g['center_pz'][:]
-    center_times = g['center_times'][:]
-    peak_charges = g['peak_charges'][:]
-    delta_py = g['delta_py'][:]
-    delta_pz = g['delta_pz'][:]
-    delta_times = g['delta_times'][:]
-    # Support both signed (post-response) and unsigned (legacy diffusion) encoding
-    if 'charges_i16' in g:
-        charges_encoded = g['charges_i16'][:]
-        scale = 32767.0
-    else:
-        charges_encoded = g['charges_u16'][:]
-        scale = 65535.0
-
-    group_starts = np.cumsum(grp_sizes) - grp_sizes
-    n_entries = int(grp_sizes.sum())
-
-    py_flat = np.empty(n_entries, dtype=np.int32)
-    pz_flat = np.empty(n_entries, dtype=np.int32)
-    t_flat = np.empty(n_entries, dtype=np.int32)
-    gid_flat = np.empty(n_entries, dtype=np.int32)
-    ch_flat = np.empty(n_entries, dtype=np.float32)
-
-    for i in range(len(grp_ids)):
-        s = int(group_starts[i])
-        sz = int(grp_sizes[i])
-        py = int(center_py[i]) + delta_py[s:s + sz].astype(np.int32)
-        pz = int(center_pz[i]) + delta_pz[s:s + sz].astype(np.int32)
-        t = int(center_times[i]) + delta_times[s:s + sz].astype(np.int32)
-        ch = float(peak_charges[i]) * charges_encoded[s:s + sz].astype(np.float32) / scale
-
-        py_flat[s:s + sz] = py
-        pz_flat[s:s + sz] = pz
-        t_flat[s:s + sz] = t
-        gid_flat[s:s + sz] = grp_ids[i]
-        ch_flat[s:s + sz] = ch
-
-    return py_flat, pz_flat, t_flat, gid_flat, ch_flat, n_entries
-
-
-def load_event_hits(hits_path, event_idx, num_time_steps=None,
-                    n_volumes=None, max_planes=3):
-    """Load correspondence and derive track labels + diffused charge.
-
-    Parameters
-    ----------
-    hits_path : str
-    event_idx : int
-        Entry index within the file (entry_NNNNNN).
-    num_time_steps : int, optional
-        If ``None``, read from hits ``/config`` attrs.
-    n_volumes : int, optional
-        If ``None``, read from hits ``/config`` attrs.
-    max_planes : int
-
-    Returns
-    -------
-    track_hits : dict
-        {(vol, plane): result from label_from_groups}
-    truth_dense : dict
-        {(vol, plane): (num_wires, num_time) ndarray}
-    group_to_track : list of arrays, one per volume
-    deposit_to_group : list of arrays, one per volume (per-deposit group id;
-        row-aligned with step deposits in the same volume; None where missing)
-    qs_fractions : list of arrays, one per volume (per-deposit fraction of
-        its group's recombined charge; None where missing)
-    """
-    from tools.track_hits import label_from_groups
-
-    track_hits = {}
-    truth_dense = {}
-
-    with h5py.File(hits_path, 'r') as f:
-        if num_time_steps is None:
-            num_time_steps = int(f['config'].attrs['num_time_steps'])
-        if n_volumes is None:
-            n_volumes = int(f['config'].attrs['n_volumes'])
-        evt = f[entry_key(event_idx)]
-        nw_arr = f['config']['num_wires'][:]
-
-        g2t_per_vol = []
-        d2g_per_vol = []
-        qs_per_vol = []
-        for v in range(n_volumes):
-            vol_key = f'volume_{v}'
-            if vol_key in evt:
-                vol_grp = evt[vol_key]
-                g2t_per_vol.append(vol_grp['group_to_track'][:]
-                                   if 'group_to_track' in vol_grp
-                                   else np.array([0], dtype=np.int32))
-                d2g_per_vol.append(vol_grp['deposit_to_group'][:]
-                                   if 'deposit_to_group' in vol_grp else None)
-                qs_per_vol.append(vol_grp['qs_fractions'][:].astype(np.float32)
-                                  if 'qs_fractions' in vol_grp else None)
-            else:
-                g2t_per_vol.append(np.array([0], dtype=np.int32))
-                d2g_per_vol.append(None)
-                qs_per_vol.append(None)
-
-        for v in range(n_volumes):
-            vol_key = f'volume_{v}'
-            if vol_key not in evt:
-                continue
-
-            vol_grp = evt[vol_key]
-            for plabel in vol_grp:
-                g = vol_grp[plabel]
-                if not isinstance(g, h5py.Group) or 'group_ids' not in g:
+                values = g['values'][()]
+                if pixel:
+                    py, pz, t = _cells(g, ('py', 'pz', 'time'))
+                    signals[(v, 0)] = {'py': py, 'pz': pz, 'time': t, 'values': values}
                     continue
-
-                is_pixel = 'delta_py' in g
-                p = {'U': 0, 'V': 1, 'Y': 2, 'Pixel': 0}.get(plabel, 0)
-
-                if is_pixel:
-                    py, pz, t, gid, ch, n_entries = _decode_plane_hits_pixel(g)
-
-                    truth_dense[(v, p)] = {
-                        'pixel_y': py, 'pixel_z': pz,
-                        'time': t, 'values': ch,
-                    }
-
-                    num_pz = int(np.max(pz)) + 1 if len(pz) > 0 else 1
-                    def decode_pixel(sk, _npz=num_pz):
-                        return np.column_stack([sk // _npz, sk % _npz])
-
-                    sk = py * num_pz + pz
-                    result = label_from_groups(
-                        sk, t, gid, ch, n_entries,
-                        g2t_per_vol[v], decode_spatial_fn=decode_pixel)
-                    track_hits[(v, p)] = result
-
+                p = ('U', 'V', 'Y').index(plane)
+                w, t = _cells(g, ('wire', 'time'))
+                if 'pedestal' in g.attrs:
+                    pedestals[(v, p)] = int(g.attrs['pedestal'])
+                if as_sparse:
+                    signals[(v, p)] = {'wire': w, 'time': t, 'values': values}
                 else:
-                    nw = int(nw_arr[v, p])
-                    if nw == 0:
-                        continue
-
-                    pk, gid, ch, n_entries = _decode_plane_hits(g, num_time_steps)
-
-                    dense = np.zeros((nw, num_time_steps), dtype=np.float32)
-                    all_w = pk // num_time_steps
-                    all_t = pk % num_time_steps
-                    valid = (all_w >= 0) & (all_w < nw) & (all_t >= 0) & (all_t < num_time_steps)
-                    np.add.at(dense, (all_w[valid], all_t[valid]), ch[valid])
-                    truth_dense[(v, p)] = dense
-
-                    result = label_from_groups(
-                        all_w[valid], all_t[valid], gid[valid], ch[valid],
-                        np.sum(valid),
-                        g2t_per_vol[v])
-                    track_hits[(v, p)] = result
-
-    return track_hits, truth_dense, g2t_per_vol, d2g_per_vol, qs_per_vol
+                    dense = np.zeros((int(num_wires[v, p]), num_time), dtype=np.float32)
+                    dense[w, t] = values
+                    signals[(v, p)] = dense
+    return signals, event_attrs, (pedestals if digitized else None)
 
 
 # =============================================================================
-# Segment <-> pixel correspondence
+# Steps, step_deposit, hits
 # =============================================================================
 
-def load_correspondence(hits_path, event_idx, v, num_time_steps=None):
-    """Per-volume deposit<->pixel correspondence tables from hits.
-
-    Unlike ``load_event_hits`` (which sums per-pixel charge and erases
-    group identity), this returns each plane's raw group-keyed entries
-    so forward/backward correspondence is a direct lookup.
-
-    Parameters
-    ----------
-    hits_path : str
-    event_idx : int
-        Entry index within the file (entry_NNNNNN).
-    v : int
-        Volume index.
-    num_time_steps : int, optional
-        If ``None``, read from the file's ``/config`` attrs.
-
-    Returns
-    -------
-    dict with keys:
-        'd2g'    (N_dep,) int32    — deposit_to_group (row-aligned with step[v])
-        'qs'     (N_dep,) float32  — qs_fractions
-        'g2t'    (n_groups,) int32 — group_to_track (optional label)
-        'planes' {label: {'wire', 'time', 'charge', 'gid'}} — per-plane flat
-                 arrays; wire/pixel-y + pixel-z for pixel readouts.
-    """
-    with h5py.File(hits_path, 'r') as f:
-        if num_time_steps is None:
-            num_time_steps = int(f['config'].attrs['num_time_steps'])
-        evt = f[entry_key(event_idx)]
-        vg_key = f'volume_{v}'
-        if vg_key not in evt:
-            return None
-        vg = evt[vg_key]
-        d2g = vg['deposit_to_group'][:]
-        qs  = vg['qs_fractions'][:].astype(np.float32)
-        g2t = vg['group_to_track'][:]
-
-        planes = {}
-        for plabel in vg:
-            g = vg[plabel]
-            if not isinstance(g, h5py.Group) or 'group_ids' not in g:
-                continue
-            if 'delta_py' in g:
-                py, pz, t, gid, ch, _ = _decode_plane_hits_pixel(g)
-                planes[plabel] = dict(pixel_y=py, pixel_z=pz,
-                                      time=t, charge=ch, gid=gid)
-            else:
-                pk, gid, ch, _ = _decode_plane_hits(g, num_time_steps)
-                planes[plabel] = dict(wire=pk // num_time_steps,
-                                      time=pk % num_time_steps,
-                                      charge=ch, gid=gid)
-
-    return {'d2g': d2g, 'qs': qs, 'g2t': g2t, 'planes': planes}
-
-
-def deposit_charge_per_plane(corr, plane_label):
-    """Total electrons from each deposit landing on pixels of one plane.
-
-    Parameters
-    ----------
-    corr : dict
-        Output of :func:`load_correspondence`.
-    plane_label : str
-        'U', 'V', 'Y', or 'Pixel'.
-
-    Returns
-    -------
-    (N_dep,) float32. Entries are zero for deposits whose group fell
-    below the hits write threshold on this plane (no pixel entries).
-    """
-    d = corr['planes'][plane_label]
-    grp_tot = np.bincount(d['gid'], weights=d['charge'],
-                          minlength=corr['g2t'].size).astype(np.float32)
-    return corr['qs'] * grp_tot[corr['d2g']]
-
-
-# =============================================================================
-# Format 3 (step / step_deposit / hits; see docs/production/data-formats.md)
-# =============================================================================
-
-def load_step3(step_path, event_idx):
-    """Steps of one event (positions_mm float32, t, de, dx, theta, phi, p, track_id)."""
-    from tools.loader import StepFile
+def load_step(step_path, event_idx):
+    """Columns of one step-file event (positions_mm float32, t, de, dx, theta,
+    phi, p, track_id)."""
     with StepFile(step_path) as sf:
         return sf.read(event_idx)
 
 
-def load_step_deposit(path, entry):
-    """step_deposit of one entry: {volume: {step_index, charge, photons, group,
-    in_window}}, rows in step-file order; group is 1-based as in hits."""
+def load_step_deposit(path, event_idx):
+    """step_deposit of one entry: (entry attributes, {volume: {step_index,
+    charge, photons, group, in_window}}), rows in step-file order; group is
+    1-based as in hits."""
     out = {}
     with h5py.File(path, 'r') as f:
-        e = f[entry]
+        e = f[entry_key(event_idx)]
+        attrs = dict(e.attrs)
         for vk in e:
             g = e[vk]
             runs = g['group_runs'][()].astype(np.int64)
@@ -614,14 +169,16 @@ def load_step_deposit(path, entry):
                 'charge': g['charge'][()], 'photons': g['photons'][()],
                 'group': np.repeat(np.arange(1, len(runs) + 1, dtype=np.int32), runs),
                 'in_window': g['in_window'][()]}
-    return out
+    return attrs, out
 
 
-def load_hits3(hits_path, entry):
-    """Hits of one entry: {(volume, plane name): {coordinates..., group, charge}}."""
+def load_hits(hits_path, event_idx):
+    """Hits of one entry: {(volume, plane name): {coordinates..., group, charge}},
+    coordinates ``wire``, ``time`` or ``py``, ``pz``, ``time``; charge in the
+    dataset's ``units`` (``scale_factor`` applied)."""
     out = {}
     with h5py.File(hits_path, 'r') as f:
-        e = f[entry]
+        e = f[entry_key(event_idx)]
         for vk in e:
             for plane in e[vk]:
                 g = e[vk][plane]
@@ -637,19 +194,47 @@ def load_hits3(hits_path, entry):
     return out
 
 
-def charge_and_photons(step, config_attrs):
-    """Electrons and photons per step from step columns and the recombination settings
-    in a format 3 config group (uniform field along x; not valid with SCE)."""
-    from types import SimpleNamespace
-    from tools.recombination import XI_FN, compute_quanta
-    if config_attrs['include_sce']:
-        raise NotImplementedError('needs the field map of the simulation')
-    pars = SimpleNamespace(**{k[len('recomb_'):]: config_attrs[k] for k in config_attrs
-                              if k.startswith('recomb_')})
-    model = config_attrs['recombination_model']
-    model = model.decode() if isinstance(model, bytes) else model
-    c = np.abs(np.sin(step['theta'].astype(np.float32)) * np.cos(step['phi'].astype(np.float32)))
-    q, l = compute_quanta(step['de'], step['dx'].astype(np.float32) / 10.0,
-                          np.arccos(np.clip(c, 0.0, 1.0)), pars.field_strength_Vcm, pars,
-                          XI_FN[model])
-    return np.asarray(q), np.asarray(l)
+def load_event_steps(step_deposit_path, event_idx, step_files=None):
+    """The steps of one entry, per volume, joined with step_deposit.
+
+    The step file is ``step_files[source_index]`` (default: the step
+    deposit file's ``config/source_files``) and its event the entry's
+    ``source_event_idx``.
+
+    Returns a list, one dict per volume: positions_mm (N, 3), de, dx, theta,
+    phi, t0_us, track_id (the step file's), charge, photons, group (1-based,
+    as in hits), in_window, step_index (step-file row).
+    """
+    if step_files is None:
+        with h5py.File(step_deposit_path, 'r') as f:
+            step_files = [s.decode() for s in f['config/source_files'][()]]
+    attrs, depo = load_step_deposit(step_deposit_path, event_idx)
+    step = load_step(step_files[int(attrs['source_index'])], int(attrs['source_event_idx']))
+    volumes = []
+    for v in range(int(attrs['n_volumes'])):
+        d = depo[v]
+        rows = d['step_index']
+        volumes.append({
+            'positions_mm': step['positions_mm'][rows],
+            'de': step['de'][rows].astype(np.float32),
+            'dx': step['dx'][rows].astype(np.float32),
+            'theta': step['theta'][rows].astype(np.float32),
+            'phi': step['phi'][rows].astype(np.float32),
+            't0_us': (step['t'][rows] / np.float32(1000.0)).astype(np.float32),
+            'track_id': step['track_id'][rows],
+            'charge': d['charge'], 'photons': d['photons'], 'group': d['group'],
+            'in_window': d['in_window'], 'step_index': rows,
+        })
+    return volumes
+
+
+def group_tracks(volumes):
+    """Per volume, the track_id of each group (its first step), indexed by the
+    1-based group id (entry 0 unused, -1). ``volumes`` is ``load_event_steps``
+    output."""
+    out = []
+    for vol in volumes:
+        g = vol['group']
+        first = np.r_[True, g[1:] != g[:-1]] if len(g) else np.zeros(0, bool)
+        out.append(np.r_[-1, vol['track_id'][first]].astype(np.int32))
+    return out

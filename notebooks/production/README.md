@@ -15,5 +15,5 @@ production workflow.
 - `output_formats.ipynb` — dense ↔ sparse ↔ bucketed; loading with
   `production/load.py`
 
-`view_production.ipynb` requires an existing production output file (sensor/step/
-hits). See `docs/production/` for batch, data-format, profiler, and slurm docs.
+`view_production.ipynb` requires an existing production output (sensor, hits,
+step_deposit) and the step files it was made from. See `docs/production/` for batch, data-format, profiler, and slurm docs.

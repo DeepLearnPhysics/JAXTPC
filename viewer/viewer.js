@@ -37,10 +37,10 @@ let deEmphPow = 5.0;
 let deEmphAmt = 0.75;
 
 // Labels (per-track metadata: track/pdg/ancestor/interaction)
-// Sourced from the optional labl/ file. When absent, label color modes
-// and the LABEL UI are hidden; correspondence highlighting still works
-// because gids come from inst/.
-let hasLabl = false;
+// The JAXTPC files carry no per-track labels (pysupera writes them), so the
+// label color modes and the LABEL UI are hidden; correspondence highlighting
+// works from the groups of step_deposit and hits.
+const hasLabl = false;
 
 // Optical
 let hasOptical = false;
@@ -1433,10 +1433,13 @@ function highlightFromGroup(gid, volIdx){
     const nSeg=segs?segs.length:0;
     let avgDE=0;
     if(segs&&vd){for(const si2 of segs) avgDE+=vd.de[si2]; avgDE/=nSeg;}
+    // Format 3: electrons of the group after recombination (step_deposit)
+    let qStr='';
+    if(segs&&vd&&vd.charge){let q=0; for(const si2 of segs) q+=vd.charge[si2]; qStr=` \u00B7 Q ${q.toExponential(2)} e\u207B`;}
     const trackId=(segs&&vd&&vd.tids)?vd.tids[si0]:'?';
     const pdgCode=(segs&&vd&&vd.pdg)?vd.pdg[si0]:0;
     let totalHL=0; for(const a of hlMap.values()) totalHL+=a.length;
-    setStatus(`Grp ${gid} \u00B7 Trk ${trackId} \u00B7 ${pdgName(pdgCode)} (${pdgCode}) \u00B7 ${nSeg} seg \u00B7 dE ${avgDE.toFixed(3)} \u00B7 ${totalHL} px`);
+    setStatus(`Grp ${gid} \u00B7 Trk ${trackId} \u00B7 ${pdgName(pdgCode)} (${pdgCode}) \u00B7 ${nSeg} seg \u00B7 dE ${avgDE.toFixed(3)}${qStr} \u00B7 ${totalHL} px`);
   }
 }
 
@@ -2187,15 +2190,14 @@ function populateVolSelect(){
     nVolumes=cfg.nVolumes;
     planeLabels=cfg.planeLabels;
     volRanges=cfg.volRanges;
-    velocityMmUs=cfg.velocityMmUs||1.6;
-    volAnodes=cfg.volAnodes||[];
-    volDriftDirs=cfg.volDriftDirs||[];
-    timeStepUs=cfg.timeStepUs||0.5;
-    isPixelMode=!!cfg.isPixel;
-    numPy=cfg.numPy||0;
-    numPz=cfg.numPz||0;
-    const readoutWindowUs=cfg.readoutWindowUs||1350;
-    hasLabl=!!cfg.hasLabl;
+    velocityMmUs=cfg.velocityMmUs;
+    volAnodes=cfg.volAnodes;
+    volDriftDirs=cfg.volDriftDirs;
+    timeStepUs=cfg.timeStepUs;
+    isPixelMode=cfg.isPixel;
+    numPy=cfg.numPy;
+    numPz=cfg.numPz;
+    const readoutWindowUs=cfg.readoutWindowUs;
     hasOptical=!!cfg.hasOptical;
     optConfig=cfg.optConfig||null;
     if(optConfig){nPmtsPerSide=Math.floor(optConfig.nChannels/2);optLabelKey=optConfig.labelKey||'interaction';}
