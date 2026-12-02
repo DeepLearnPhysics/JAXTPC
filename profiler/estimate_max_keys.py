@@ -147,7 +147,7 @@ def _estimate_keys_element_count(group_ids, s_idx, keep, element_table,
 
 def build_pixel_value_table(sim_config, vol_geom, num_s=32,
                             pixel_kernel_path=None):
-    """Sorted-DESC |kernel value| per s-level (ADC per electron) for pixel.
+    """Sorted-DESC |kernel value| per s-level (electron/us per electron) for pixel.
 
     Same kernel as build_pixel_element_table, but keeps the full value
     distribution so the estimate can count, per deposit, how many cells clear
