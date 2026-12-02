@@ -172,9 +172,9 @@ The wire and pixel paths use *different* unit conventions at the hits stage. Thi
 
 | Threshold | Wire | Pixel | Where applied |
 |---|---|---|---|
-| `inter_thresh` | ENC | ADC | In JIT: box compaction (`track_hits.py:1144` wire / `:839` pixel) and merge per-chunk pruning (`merge_chunk_sensor_hits:367`) |
-| `corr_threshold` / `hits_threshold` | ENC | ADC | Host, CSR encode (`save.py:447` wire / `:528` pixel) |
-| `threshold_adc` | ADC | ADC | Host, `to_sparse` (`output.py:155, 203, 250…`) on sensor only |
+| `inter_thresh` | ENC | ADC | In JIT: box compaction (`track_hits.py:create_track_hits_fn_for_volume` wire / `create_pixel_track_hits_fn` pixel) and merge per-chunk pruning (`merge_chunk_sensor_hits`) |
+| `corr_threshold` / `hits_threshold` | ENC | ADC | Host, hits encode: format 2 `save.py:encode_correspondence_csr` / `_pixel`; format 3 `save.py:select_hits3` (pixel: gated on the sensor cells, keeps each cell's largest entry; rule in `docs/production/data-formats.md`) |
+| `threshold_adc` | ADC | ADC | Host, `output.py:to_sparse` on sensor only |
 
 **Wire kernel NPZ caveat:** `tools/responses/{U,V,Y}_plane_kernel.npz` carry `units = 'ADC_per_electron'` plus an `adc_per_electron ≈ 0.005` field. **In this pipeline `tools/kernels.py:load_response_kernels` treats the kernel values as a dimensionless field-impulse contribution** — `intensity (electrons) × kernel → ENC`. The `adc_per_electron`/`electrons_per_adc` metadata is *not* consumed in the JIT path; it's informational, reflecting the kernel's first-principles calibration source. The "ADC" in `_digitize_signal` is just the quantization step (round + pedestal + clip) on values that the downstream electronics chain has shaped into ADC-scale.
 

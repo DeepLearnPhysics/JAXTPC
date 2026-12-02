@@ -412,6 +412,23 @@ Steps outside every volume are not in `step_deposit`. Axes are `wire`, `time` or
 `py`, `pz`, `time`. Read with `load_step3`, `load_step_deposit`, `load_hits3` and
 `charge_and_photons` of `production/load.py`.
 
+**Which hits entries are stored** (`production/save.py:select_hits3`):
+
+- pixel: an entry (group, cell, q) is stored iff its cell is a sensor cell
+  (`|sum over groups| >= threshold_adc`; the pixel signal is that sum) and
+  `|q| > hits_threshold` or it is the cell's largest-`|q|` entry (ties: the lowest
+  group id, the simulator's order within a cell). So every sensor cell has at
+  least one entry and no entry lies off the sensor, up to cells at the threshold
+  where the GPU and host sums round differently; `hits_threshold` does not bound
+  every entry. Every entry has
+  `|q| > inter_thresh`, and `run_batch` requires `inter_thresh >= hits_threshold / 32`,
+  so a kept entry never stores charge 0.
+- wire: `|q| > hits_threshold`. Wire entries are charge before the detector response
+  and do not sum to the sensor, so they are not gated on it; gating wire would need
+  that relation.
+
+Format 2 (non-step input) hits are unchanged.
+
 ## See also
 
 - [Capacities & overflow](../concepts/capacities.md) — the array budgets these

@@ -22,7 +22,7 @@ the part that bites:
 | Threshold | Wire | Pixel | Where applied |
 |---|---|---|---|
 | `inter_thresh` | ENC | ADC | in-JIT box compaction / merge pruning (`track_hits.py`) |
-| `corr_threshold` / `hits_threshold` | ENC | ADC | host, CSR encode (`production/save.py`) |
+| `corr_threshold` / `hits_threshold` | ENC | ADC | host, CSR encode (`production/save.py`); format 3 pixel: gated on the sensor cells, see [data formats](../production/data-formats.md#format-3-step-file-input) |
 | `threshold_adc` | ADC | ADC | host, `to_sparse` (sensor only, `tools/output.py`) |
 
 So when you set a threshold, ask **which readout** and **which stage** — an

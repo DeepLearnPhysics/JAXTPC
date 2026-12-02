@@ -405,6 +405,9 @@ If `--data` is an edep-sim step file (`/edep/db/set/stepTruth true`), the output
 is `sensor`, `hits` and `step_deposit` (no `step`), and `--merge-output` is required.
 See [docs/production/data-formats.md](../docs/production/data-formats.md).
 
+Which hits entries are stored (pixel: gated on the sensor, each sensor cell's largest
+entry kept) is `save.select_hits3`; the rule is in data-formats.md.
+
 ## Bidirectional Correspondence
 
 Correspondence between 3D deposits (step) and 2D pixels (sensor) is
