@@ -170,9 +170,24 @@ inside the volume, in step-file order; steps outside every volume are not in
 
 ## Load recipes
 
-`production/load.py` reads these files: `load_step3(step_path, i)` (the step
-columns of step-file entry `i`), `load_step_deposit(path, entry)`,
-`load_hits3(path, entry)` and `load_event_sensor(path, i, as_sparse=True)`.
+`production/load.py` reads these files (entry `i`):
+
+```python
+from production.load import (output_paths, load_event_sensor, load_event_steps,
+                             load_hits, group_tracks)
+
+paths = output_paths(outdir, dataset, name)          # {sensor, hits, step_deposit}
+signals, attrs, pedestals = load_event_sensor(paths['sensor'], i, as_sparse=True)
+steps = load_event_steps(paths['step_deposit'], i)   # per volume: the step file's
+                                                     # columns + charge, photons, group, in_window
+hits = load_hits(paths['hits'], i)                   # {(volume, plane): coords, group, charge}
+g2t = group_tracks(steps)                            # per volume: track of each group
+```
+
+`load_event_steps` finds the step event through `source_index` and
+`source_event_idx` (the step files are `config/source_files`, or pass
+`step_files`). `load_step(step_path, j)` reads step-file event `j`,
+`load_step_deposit(path, i)` the step_deposit entry alone.
 
 ## See also
 

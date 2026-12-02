@@ -37,10 +37,10 @@ let deEmphPow = 5.0;
 let deEmphAmt = 0.75;
 
 // Labels (per-track metadata: track/pdg/ancestor/interaction)
-// Sourced from the optional labl/ file. When absent, label color modes
-// and the LABEL UI are hidden; correspondence highlighting still works
-// because gids come from inst/.
-let hasLabl = false;
+// The JAXTPC files carry no per-track labels (pysupera writes them), so the
+// label color modes and the LABEL UI are hidden; correspondence highlighting
+// works from the groups of step_deposit and hits.
+const hasLabl = false;
 
 // Optical
 let hasOptical = false;
@@ -2190,15 +2190,14 @@ function populateVolSelect(){
     nVolumes=cfg.nVolumes;
     planeLabels=cfg.planeLabels;
     volRanges=cfg.volRanges;
-    velocityMmUs=cfg.velocityMmUs||1.6;
-    volAnodes=cfg.volAnodes||[];
-    volDriftDirs=cfg.volDriftDirs||[];
-    timeStepUs=cfg.timeStepUs||0.5;
-    isPixelMode=!!cfg.isPixel;
-    numPy=cfg.numPy||0;
-    numPz=cfg.numPz||0;
-    const readoutWindowUs=cfg.readoutWindowUs||1350;
-    hasLabl=!!cfg.hasLabl;
+    velocityMmUs=cfg.velocityMmUs;
+    volAnodes=cfg.volAnodes;
+    volDriftDirs=cfg.volDriftDirs;
+    timeStepUs=cfg.timeStepUs;
+    isPixelMode=cfg.isPixel;
+    numPy=cfg.numPy;
+    numPz=cfg.numPz;
+    const readoutWindowUs=cfg.readoutWindowUs;
     hasOptical=!!cfg.hasOptical;
     optConfig=cfg.optConfig||null;
     if(optConfig){nPmtsPerSide=Math.floor(optConfig.nChannels/2);optLabelKey=optConfig.labelKey||'interaction';}

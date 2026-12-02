@@ -1,19 +1,16 @@
 import h5wasm from 'https://cdn.jsdelivr.net/npm/h5wasm@0.10.1/dist/esm/hdf5_hl.js';
 import { install_plugins } from 'https://cdn.jsdelivr.net/npm/h5wasm-plugins@0.3.0/index.mjs';
 
-let mod, stepF, hitsF, sensorF, lablF, optF, maxTime, nEvents, nVolumes, nPlanes;
-// Format 3 (edep-sim step file input): steps come from the edep-sim step file,
-// charge and groups from step_deposit (rows = step-file rows, via step_index).
-let depoF = null, isFormat3 = false;
-let hasSensor = false;
-let hasLabl = false;
+let mod, hitsF, sensorF, depoF, optF, maxTime, nEvents, nVolumes, nPlanes;
+// The edep-sim step files of the run, in source_index order; an entry's steps
+// are entry source_event_idx of stepFs[source_index], selected by step_deposit.
+let stepFs = [];
 let hasOptical = false;
 let isPixel = false;     // pixel vs wire readout
-let cachedInstSensor = null; // pixel: inst-derived sensor data (when no sensor file)
-let numPy = 0, numPz = 0; // pixel grid dimensions (when isPixel)
-let velocityMmUs = 1.6; // default, read from config
+let numPy = 0, numPz = 0; // pixel grid dimensions (config pixel_shape)
+let velocityMmUs = 0;    // config velocity_cm_us
 let volAnodes = [];      // x_anode per volume in mm
-let volDriftDirs = [];   // drift direction per volume
+let volDriftDirs = [];   // drift direction per volume (config drift_direction)
 const WIRE_LABELS = ['U', 'V', 'Y'];
 const PIXEL_LABELS = ['Y-T', 'Z-T', 'Y-Z'];
 
@@ -24,74 +21,36 @@ function readAttr(grp, name) {
   return typeof v === 'bigint' ? Number(v) : v;
 }
 
-// Entry group name of event idx: entry_NNNNNN (format 2), event_NNN (format 1).
-function entryKey(f, idx) {
-  const k2 = 'entry_' + String(idx).padStart(6, '0');
-  if (f && f.get(k2)) return k2;
-  return 'event_' + String(idx).padStart(3, '0');
-}
-
-// Attribute of a file's /config group (undefined when there is none: the
-// edep-sim step file of format 3 has no config).
-function cfgAttr(f, name) {
-  const c = f && f.get('config');
-  return c ? readAttr(c, name) : undefined;
+// Entry group name of entry idx.
+function entryKey(idx) {
+  return 'entry_' + String(idx).padStart(6, '0');
 }
 
 // Per-entry cells of one hits plane, flattened: group id, charge and the
-// coordinates in `coords` (e.g. ['wire', 'time']). Format 3 stores
-// group_center_<c> + offset_<c> and an integer charge with a scale_factor;
-// format 2 stores center_<c>s + delta_<c>s and charges relative to the peak.
+// coordinates in `coords` (e.g. ['wire', 'time']): cell = group_center_<c> of
+// its group + offset_<c>; charge = integer charge times its scale_factor.
 function decodeHitsPlane(g, coords) {
   const grpIds = new Int32Array(g.get('group_ids').value);
   const grpSz = new Uint16Array(g.get('group_sizes').value);
   const nG = grpIds.length;
   let nEnt = 0; for (let i = 0; i < nG; i++) nEnt += grpSz[i];
-  const f3 = !!g.get('group_center_' + coords[0]);
-  const f2Name = { wire: 'wires', time: 'times', py: 'py', pz: 'pz' };
-  const centers = coords.map(c => new Int16Array(
-    g.get(f3 ? 'group_center_' + c : 'center_' + f2Name[c]).value));
-  const offsets = coords.map(c => new Int8Array(
-    g.get(f3 ? 'offset_' + c : 'delta_' + f2Name[c]).value));
+  const centers = coords.map(c => new Int16Array(g.get('group_center_' + c).value));
+  const offsets = coords.map(c => g.get('offset_' + c).value);
   const out = coords.map(() => new Int32Array(nEnt));
   const gid = new Int32Array(nEnt), ch = new Float32Array(nEnt);
-  let q = null, scale = 1, peak = null;
-  if (f3) {
-    const qDs = g.get('charge');
-    q = qDs.value; scale = readAttr(qDs, 'scale_factor') || 1;
-  } else {
-    peak = new Float32Array(g.get('peak_charges').value);
-    const i16 = g.get('charges_i16');
-    q = i16 ? new Int16Array(i16.value) : new Uint16Array(g.get('charges_u16').value);
-    scale = i16 ? 1 / 32767 : 1 / 65535;
-  }
+  const qDs = g.get('charge');
+  const q = qDs.value, scale = readAttr(qDs, 'scale_factor');
   let s = 0;
   for (let i = 0; i < nG; i++) {
     const sz = grpSz[i];
     for (let j = 0; j < sz; j++) {
       for (let c = 0; c < coords.length; c++) out[c][s + j] = centers[c][i] + offsets[c][s + j];
       gid[s + j] = grpIds[i];
-      ch[s + j] = (peak ? peak[i] : 1) * q[s + j] * scale;
+      ch[s + j] = q[s + j] * scale;
     }
     s += sz;
   }
   return { coords: out, gid, ch, n: nEnt };
-}
-
-function readF16(ds) {
-  const meta = ds.metadata, nEl = meta.total_size, nb = meta.size * nEl;
-  const ptr = mod._malloc(nb);
-  mod.get_dataset_data(ds.file_id, ds.path, null, null, null, BigInt(ptr));
-  const raw = new Uint8Array(mod.HEAPU8.buffer, ptr, nb).slice();
-  mod._free(ptr);
-  const dv = new DataView(raw.buffer), out = new Float32Array(nEl);
-  for (let i = 0; i < nEl; i++) {
-    const h = dv.getUint16(i * 2, true), s = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
-    if (e === 0) out[i] = (s ? -1 : 1) * (m / 1024) * Math.pow(2, -14);
-    else if (e === 31) out[i] = m === 0 ? (s ? -Infinity : Infinity) : NaN;
-    else out[i] = (s ? -1 : 1) * (1 + m / 1024) * Math.pow(2, e - 15);
-  }
-  return out;
 }
 
 function mountUrl(url, wasmName) {
@@ -146,8 +105,8 @@ function aggregateDisplay(pk, ch, mod2) {
   return { w, t, c, n: nd };
 }
 
-// Format 3: one volume's steps, gathered from the edep-sim step columns by
-// step_deposit's step_index; groups from its group_runs (1-based, as in hits).
+// One volume's steps, gathered from the edep-sim step columns by step_deposit's
+// step_index; groups from its group_runs (1-based, as in hits).
 function volumeFromStepDeposit(vg, step) {
   const di = new Uint32Array(vg.get('step_index').value);
   const n = di.length;
@@ -169,190 +128,91 @@ function volumeFromStepDeposit(vg, step) {
 }
 
 function decodeEvent(idx) {
-  const key = entryKey(isFormat3 ? depoF : stepF, idx);
-  const sEvt = isFormat3 ? depoF.get(key) : stepF.get(key);
+  const key = entryKey(idx);
+  const sEvt = depoF.get(key);
   const cEvt = hitsF.get(key);
-  const lEvt = hasLabl ? lablF.get(key) : null;
-  const srcAttr = readAttr(sEvt, 'source_event_idx');
-  const srcIdx = srcAttr != null ? srcAttr : idx;
-  const nVol = readAttr(sEvt, 'n_volumes') || nVolumes;
-
-  let step = null;
-  if (isFormat3) {
-    const e = stepF.get(entryKey(stepF, srcIdx));
-    step = { pos: e.get('positions').value, de: e.get('de').value,
-             t: e.get('t').value, tid: e.get('track_id').value };
-  }
+  const srcIdx = readAttr(sEvt, 'source_event_idx');
+  const nVol = readAttr(sEvt, 'n_volumes');
+  const e = stepFs[readAttr(sEvt, 'source_index')].get(entryKey(srcIdx));
+  const step = { pos: e.get('positions').value, de: e.get('de').value,
+                 t: e.get('t').value, tid: e.get('track_id').value };
 
   const volumes = [];
   for (let v = 0; v < nVol; v++) {
     const vKey = 'volume_' + v;
-    const vg = sEvt.get(vKey);
-    if (!vg) { volumes.push({ n: 0, planes: {} }); continue; }
-
-    const vol3 = isFormat3 ? volumeFromStepDeposit(vg, step) : null;
-    const n = isFormat3 ? vol3.n : (readAttr(vg, 'n_actual') || 0);
+    const vol = volumeFromStepDeposit(sEvt.get(vKey), step);
+    const n = vol.n;
     if (n === 0) { volumes.push({ n: 0, planes: {} }); continue; }
+    const pos = vol.pos;
 
-    let pos, de;
-    if (isFormat3) {
-      pos = vol3.pos; de = vol3.de;
-    } else {
-      const posStep = readAttr(vg, 'pos_step_mm');
-      const origin = [readAttr(vg, 'pos_origin_x'), readAttr(vg, 'pos_origin_y'), readAttr(vg, 'pos_origin_z')];
-      const posRaw = vg.get('positions').value;
-      pos = new Float32Array(n * 3);
-      for (let i = 0; i < n * 3; i++) pos[i] = posRaw[i] * posStep + origin[i % 3];
-      de = readF16(vg.get('de'));
+    // drift arrival time
+    const arrivalTime = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      arrivalTime[i] = vol.t0[i] + Math.abs(pos[i * 3] - volAnodes[v]) / velocityMmUs;
     }
 
-    // Per-volume per-particle decomposition (format 2: hits owns
-    // deposit_to_group; format 3: step_deposit's group_runs)
+    // Per-group charge at the sensor cells (hits)
     const volPlanes = {};
     const iVol = cEvt.get(vKey);
-    let gids;
-    if (isFormat3) {
-      gids = vol3.gids;
-    } else if (iVol && iVol.get('deposit_to_group')) {
-      const d2gDs = iVol.get('deposit_to_group');
-      gids = new Int32Array(d2gDs.value);
+    if (isPixel) {
+      // Pixel mode: decode (py, pz, time) cells → 3 projected planes
+      const g = iVol.get('Pixel');
+      if (g) {
+        const h = decodeHitsPlane(g, ['py', 'pz', 'time']);
+        const [allPy, allPz, allT] = h.coords;
+        const allGid = h.gid, allCh = h.ch, nEnt = h.n;
+
+        // Y-T: pk = py * maxTime + time
+        const pkYT = new Int32Array(nEnt);
+        for (let i = 0; i < nEnt; i++) pkYT[i] = allPy[i] * maxTime + allT[i];
+        const dispYT = aggregateDisplay(pkYT, allCh, maxTime);
+        volPlanes['Y-T'] = { corrPK: pkYT, corrGID: allGid, corrCH: allCh, nCorr: nEnt,
+          dispW: dispYT.w, dispT: dispYT.t, dispCH: dispYT.c, nDisp: dispYT.n };
+
+        // Z-T: pk = pz * maxTime + time
+        const pkZT = new Int32Array(nEnt);
+        for (let i = 0; i < nEnt; i++) pkZT[i] = allPz[i] * maxTime + allT[i];
+        const dispZT = aggregateDisplay(pkZT, allCh, maxTime);
+        volPlanes['Z-T'] = { corrPK: pkZT, corrGID: allGid, corrCH: allCh, nCorr: nEnt,
+          dispW: dispZT.w, dispT: dispZT.t, dispCH: dispZT.c, nDisp: dispZT.n };
+
+        // Y-Z: pk = py * numPz + pz
+        const pkYZ = new Int32Array(nEnt);
+        for (let i = 0; i < nEnt; i++) pkYZ[i] = allPy[i] * numPz + allPz[i];
+        const dispYZ = aggregateDisplay(pkYZ, allCh, numPz);
+        volPlanes['Y-Z'] = { corrPK: pkYZ, corrGID: allGid, corrCH: allCh, nCorr: nEnt,
+          dispW: dispYZ.w, dispT: dispYZ.t, dispCH: dispYZ.c, nDisp: dispYZ.n };
+      }
     } else {
-      gids = new Int32Array(n);  // no hits data: zeros (highlighting will no-op)
-    }
-
-    // Per-deposit labels via labl (optional). labl carries
-    // deposit_to_track (N,) FK + per-unique-track dimension table
-    // (track_ids, track_pdg, track_interaction, track_ancestor).
-    // Format 3: the step file's track_id (mctruth particle row).
-    let tids = isFormat3 ? vol3.tids : null, pdg = null, ancTids = null, intIds = null;
-    if (lEvt) {
-      const lVol = lEvt.get(vKey);
-      const d2tDs = lVol && lVol.get('deposit_to_track');
-      if (d2tDs) {
-        tids = new Int32Array(d2tDs.value);
-        const trackIds = lVol.get('track_ids') ? new Int32Array(lVol.get('track_ids').value) : null;
-        if (trackIds && trackIds.length > 0) {
-          // Build track_id -> dim-table index map (T is small: ~few thousand)
-          const tidToRow = new Map();
-          for (let r = 0; r < trackIds.length; r++) tidToRow.set(trackIds[r], r);
-          const trkPdg = lVol.get('track_pdg') ? new Int32Array(lVol.get('track_pdg').value) : null;
-          const trkInt = lVol.get('track_interaction') ? new Int32Array(lVol.get('track_interaction').value) : null;
-          const trkAnc = lVol.get('track_ancestor') ? new Int32Array(lVol.get('track_ancestor').value) : null;
-          if (trkPdg) {
-            pdg = new Int32Array(n);
-            for (let i = 0; i < n; i++) { const r = tidToRow.get(tids[i]); if (r !== undefined) pdg[i] = trkPdg[r]; }
-          }
-          if (trkAnc) {
-            ancTids = new Int32Array(n);
-            for (let i = 0; i < n; i++) { const r = tidToRow.get(tids[i]); if (r !== undefined) ancTids[i] = trkAnc[r]; }
-          }
-          if (trkInt) {
-            intIds = new Int32Array(n);
-            for (let i = 0; i < n; i++) { const r = tidToRow.get(tids[i]); if (r !== undefined) intIds[i] = trkInt[r]; }
-          }
-        }
+      // Wire mode: decode per-plane (wire, time) per-group entries
+      for (let p = 0; p < nPlanes; p++) {
+        const pl = WIRE_LABELS[p];
+        const g = iVol.get(pl);
+        if (!g) continue;
+        const h = decodeHitsPlane(g, ['wire', 'time']);
+        const [hw, ht] = h.coords;
+        const nEnt = h.n, gid = h.gid, ch = h.ch;
+        const pk = new Int32Array(nEnt);
+        for (let i = 0; i < nEnt; i++) pk[i] = hw[i] * maxTime + ht[i];
+        const disp = aggregateDisplay(pk, ch, maxTime);
+        volPlanes[pl] = { corrPK: pk, corrGID: gid, corrCH: ch, nCorr: nEnt,
+          dispW: disp.w, dispT: disp.t, dispCH: disp.c, nDisp: disp.n };
       }
     }
 
-    // t0_us (float16) and drift arrival time
-    let t0 = null, arrivalTime = null;
-    if (isFormat3 || vg.get('t0_us')) {
-      t0 = isFormat3 ? vol3.t0 : readF16(vg.get('t0_us'));
-      arrivalTime = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        const driftDist = Math.abs(pos[i * 3] - volAnodes[v]);
-        arrivalTime[i] = t0[i] + driftDist / velocityMmUs;
-      }
-    }
-    if (iVol) {
-      if (isPixel) {
-        // Pixel mode: decode (py, pz, time) voxels → 3 projected planes
-        const g = iVol.get('Pixel');
-        if (g && g.get('group_ids')) {
-          const h = decodeHitsPlane(g, ['py', 'pz', 'time']);
-          const [allPy, allPz, allT] = h.coords;
-          const allGid = h.gid, allCh = h.ch, nEnt = h.n;
-
-          // Project into 3 planes
-          // Y-T: pk = py * maxTime + time
-          const pkYT = new Int32Array(nEnt);
-          for (let i = 0; i < nEnt; i++) pkYT[i] = allPy[i] * maxTime + allT[i];
-          const dispYT = aggregateDisplay(pkYT, allCh, maxTime);
-          volPlanes['Y-T'] = { corrPK: pkYT, corrGID: allGid, corrCH: allCh, nCorr: nEnt,
-            dispW: dispYT.w, dispT: dispYT.t, dispCH: dispYT.c, nDisp: dispYT.n };
-
-          // Z-T: pk = pz * maxTime + time
-          const pkZT = new Int32Array(nEnt);
-          for (let i = 0; i < nEnt; i++) pkZT[i] = allPz[i] * maxTime + allT[i];
-          const dispZT = aggregateDisplay(pkZT, allCh, maxTime);
-          volPlanes['Z-T'] = { corrPK: pkZT, corrGID: allGid, corrCH: allCh, nCorr: nEnt,
-            dispW: dispZT.w, dispT: dispZT.t, dispCH: dispZT.c, nDisp: dispZT.n };
-
-          // Y-Z: pk = py * numPz + pz
-          const pkYZ = new Int32Array(nEnt);
-          for (let i = 0; i < nEnt; i++) pkYZ[i] = allPy[i] * numPz + allPz[i];
-          const dispYZ = aggregateDisplay(pkYZ, allCh, numPz);
-          volPlanes['Y-Z'] = { corrPK: pkYZ, corrGID: allGid, corrCH: allCh, nCorr: nEnt,
-            dispW: dispYZ.w, dispT: dispYZ.t, dispCH: dispYZ.c, nDisp: dispYZ.n };
-        }
-      } else {
-        // Wire mode: decode per-plane (wire, time) per-instance entries
-        for (let p = 0; p < nPlanes; p++) {
-          const pl = WIRE_LABELS[p];
-          const g = iVol.get(pl);
-          if (!g || !g.get('group_ids')) continue;
-
-          const h = decodeHitsPlane(g, ['wire', 'time']);
-          const [hw, ht] = h.coords;
-          const nEnt = h.n, gid = h.gid, ch = h.ch;
-          const pk = new Int32Array(nEnt);
-          for (let i = 0; i < nEnt; i++) pk[i] = hw[i] * maxTime + ht[i];
-          const disp = aggregateDisplay(pk, ch, maxTime);
-          volPlanes[pl] = { corrPK: pk, corrGID: gid, corrCH: ch, nCorr: nEnt,
-            dispW: disp.w, dispT: disp.t, dispCH: disp.c, nDisp: disp.n };
-        }
-      }
-    }
-
-    const charge = isFormat3 ? vol3.charge : null;  // electrons per step (step_deposit)
-    volumes.push({ pos, de, charge, tids, gids, pdg, ancTids, intIds, t0, arrivalTime, n, planes: volPlanes });
-  }
-
-  // Pixel without sensor: cache inst-derived signal for decodeSensor
-  if (isPixel && !hasSensor) {
-    const labels = PIXEL_LABELS;
-    const sVols = [];
-    const norms = {};
-    for (let v = 0; v < nVol; v++) {
-      const vp = {};
-      for (const pl of labels) {
-        const d = volumes[v].planes[pl];
-        if (d) vp[pl] = { wires: d.dispW, times: d.dispT, values: d.dispCH, n: d.nDisp };
-      }
-      sVols.push(vp);
-    }
-    for (const pl of labels) {
-      let mn = Infinity, mx = -Infinity;
-      for (let v = 0; v < nVol; v++) {
-        const d = sVols[v][pl]; if (!d) continue;
-        for (let i = 0; i < d.n; i++) { if (d.values[i] < mn) mn = d.values[i]; if (d.values[i] > mx) mx = d.values[i]; }
-      }
-      if (mn === Infinity) { mn = -25; mx = 25; }
-      norms[pl] = [mn, mx];
-    }
-    cachedInstSensor = { sensorVols: sVols, sensorNorms: norms };
+    // tids: the step file's track_id (mctruth particle row); no pdg, ancestor
+    // or interaction labels in these files.
+    volumes.push({ pos, de: vol.de, charge: vol.charge, tids: vol.tids, gids: vol.gids,
+                   pdg: null, ancTids: null, intIds: null, t0: vol.t0, arrivalTime, n,
+                   planes: volPlanes });
   }
 
   return { volumes, config: { event_idx: srcIdx, max_time: maxTime, n_volumes: nVol } };
 }
 
 function decodeSensor(idx) {
-  // Pixel without sensor file: return inst-derived signal
-  if (isPixel && !hasSensor && cachedInstSensor) return cachedInstSensor;
-
-  const key = entryKey(sensorF, idx);
-  const rEvt = sensorF.get(key);
-  const nVol = readAttr(rEvt, 'n_volumes') || nVolumes;
+  const rEvt = sensorF.get(entryKey(idx));
+  const nVol = readAttr(rEvt, 'n_volumes');
   const labels = isPixel ? PIXEL_LABELS : WIRE_LABELS;
 
   const sensorVols = [];
@@ -365,22 +225,14 @@ function decodeSensor(idx) {
       if (isPixel) {
         // Pixel mode: read (py, pz, time, value) and project into 3 2D planes
         const g = vg.get('Pixel');
-        if (g && g.get('delta_py')) {
+        if (g && g.get('values')) {   // int32 pixel values (no cell above threshold: no datasets)
           const dpy = new Int16Array(g.get('delta_py').value);
           const dpz = new Int16Array(g.get('delta_pz').value);
           const dt = new Int16Array(g.get('delta_time').value);
-          const rawVals = g.get('values').value;
-          const nn = rawVals.length;
-          let vals;
-          if (rawVals instanceof Uint16Array) {
-            const ped = readAttr(g, 'pedestal') || 0;
-            vals = new Float32Array(nn);
-            for (let i = 0; i < nn; i++) vals[i] = rawVals[i] - ped;
-          } else {
-            vals = new Float32Array(rawVals);
-          }
+          const vals = new Float32Array(g.get('values').value);
+          const nn = vals.length;
           const allPy = new Int32Array(nn), allPz = new Int32Array(nn), allT = new Int32Array(nn);
-          let cpy = readAttr(g, 'py_start') || 0, cpz = readAttr(g, 'pz_start') || 0, ct = readAttr(g, 'time_start') || 0;
+          let cpy = readAttr(g, 'py_start'), cpz = readAttr(g, 'pz_start'), ct = readAttr(g, 'time_start');
           for (let i = 0; i < nn; i++) { cpy += dpy[i]; cpz += dpz[i]; ct += dt[i]; allPy[i] = cpy; allPz[i] = cpz; allT[i] = ct; }
 
           // Y-T projection: aggregate over pz
@@ -424,14 +276,14 @@ function decodeSensor(idx) {
         for (let p = 0; p < nPlanes; p++) {
           const pl = WIRE_LABELS[p];
           const g = vg.get(pl);
-          if (!g || !g.get('delta_wire')) continue;
+          if (!g || !g.get('values')) continue;    // no cell above threshold
           const dw = new Int16Array(g.get('delta_wire').value);
           const dt = new Int16Array(g.get('delta_time').value);
           const rawVals = g.get('values').value;
           const nn = rawVals.length;
           let vals;
-          if (rawVals instanceof Uint16Array) {
-            const ped = readAttr(g, 'pedestal') || 0;
+          if (rawVals instanceof Uint16Array) {      // digitized: raw ADC = pedestal + signal
+            const ped = readAttr(g, 'pedestal');
             vals = new Float32Array(nn);
             for (let i = 0; i < nn; i++) vals[i] = rawVals[i] - ped;
           } else {
@@ -466,7 +318,7 @@ function decodeSensor(idx) {
 
 function decodeLight(idx, activityThresh, gapNs) {
   if (!optF) return { stitched: null };
-  const key = entryKey(optF, idx);
+  const key = entryKey(idx);
   const evt = optF.get(key);
   if (!evt) return { stitched: null };
 
@@ -636,135 +488,63 @@ self.onmessage = async function(e) {
   if (action === 'init') {
     mod = await h5wasm.ready;
     // Filters of run_batch --codec (default blosc-zstd); gzip is built in.
-    try {
-      await install_plugins(mod, ['blosc', 'zstd', 'lz4', 'lzf']);
-    } catch (err) {
-      console.warn('h5wasm-plugins not installed (only gzip files readable):', err);
-    }
+    await install_plugins(mod, ['blosc', 'zstd', 'lz4', 'lzf']);
     const base = e.data.base;
     const manifest = e.data.manifest;
-    const stepKey = manifest.step || manifest.seg;
-    const hitsKey = manifest.hits || manifest.inst;
-    mountUrl(base + '/' + stepKey, 'step.h5');
-    mountUrl(base + '/' + hitsKey, 'hits.h5');
-    stepF = new h5wasm.File('/step.h5', 'r');
+    mountUrl(base + '/' + manifest.hits, 'hits.h5');
+    mountUrl(base + '/' + manifest.sensor, 'sensor.h5');
+    mountUrl(base + '/' + manifest.step_deposit, 'step_deposit.h5');
     hitsF = new h5wasm.File('/hits.h5', 'r');
-    if (manifest.step_deposit) {
-      mountUrl(base + '/' + manifest.step_deposit, 'step_deposit.h5');
-      depoF = new h5wasm.File('/step_deposit.h5', 'r');
-      isFormat3 = true;
-    }
-    // Run-level config: JAXTPC's step file (format 2) or step_deposit (format 3)
-    const runF = isFormat3 ? depoF : stepF;
+    sensorF = new h5wasm.File('/sensor.h5', 'r');
+    depoF = new h5wasm.File('/step_deposit.h5', 'r');
+    stepFs = manifest.steps.map((u, i) => {
+      mountUrl(base + '/' + u, 'step' + i + '.h5');
+      return new h5wasm.File('/step' + i + '.h5', 'r');
+    });
 
-    // Sensor file is optional for pixel (signal derivable from inst)
-    if (manifest.sensor) {
-      mountUrl(base + '/' + manifest.sensor, 'sensor.h5');
-      sensorF = new h5wasm.File('/sensor.h5', 'r');
-      hasSensor = true;
-    }
-
-    // Optional labl file (per-track label dimension table)
-    if (manifest.labl) {
-      mountUrl(base + '/' + manifest.labl, 'labl.h5');
-      lablF = new h5wasm.File('/labl.h5', 'r');
-      hasLabl = true;
-    }
-
-    // Verify run_id consistency across files
-    const stepRid = cfgAttr(runF, 'run_id');
-    const hitsRid = cfgAttr(hitsF, 'run_id');
-    if (stepRid != null && hitsRid != null && stepRid !== hitsRid) {
-      throw new Error(`run_id mismatch: step=${stepRid}, hits=${hitsRid}`);
-    }
-    if (hasSensor) {
-      const sensorRid = cfgAttr(sensorF, 'run_id');
-      if (stepRid != null && sensorRid != null && stepRid !== sensorRid) {
-        throw new Error(`run_id mismatch: step=${stepRid}, sensor=${sensorRid}`);
-      }
-    }
-    if (hasLabl) {
-      const lablRid = cfgAttr(lablF, 'run_id');
-      if (stepRid != null && lablRid != null && stepRid !== lablRid) {
-        throw new Error(`run_id mismatch: step=${stepRid}, labl=${lablRid}`);
+    // The three files of one run carry the same config
+    const cfg = depoF.get('config');
+    for (const f of [hitsF, sensorF]) {
+      if (readAttr(f.get('config'), 'batch_timestamp') !== readAttr(cfg, 'batch_timestamp')) {
+        throw new Error('the sensor, hits and step_deposit files are not from one run');
       }
     }
 
-    maxTime = readAttr(hitsF.get('config'), 'num_time_steps');
-    nEvents = cfgAttr(runF, 'n_events');
-    nVolumes = cfgAttr(runF, 'n_volumes') || 2;
-    const nwRaw = hitsF.get('config/num_wires').value;
-    nPlanes = nwRaw.length / nVolumes;
-    isPixel = (nPlanes === 0);
+    maxTime = readAttr(cfg, 'num_time_steps');
+    nEvents = readAttr(cfg, 'n_events');
+    nVolumes = readAttr(cfg, 'n_volumes');
+    isPixel = readAttr(cfg, 'readout_type') === 'pixel';
+    const nwRaw = cfg.get('num_wires').value;
 
     const numWires = [];
     if (isPixel) {
       nPlanes = 3; // 3 projections: Y-T, Z-T, Y-Z
-      // Infer pixel grid from inst or sensor data
-      const probeEvt = hasSensor ? sensorF.get(entryKey(sensorF, 0)) : hitsF.get(entryKey(hitsF, 0));
-      let maxPyVal = 100, maxPzVal = 100;
-      for (let v = 0; v < nVolumes; v++) {
-        const pg = hasSensor
-          ? probeEvt.get('volume_' + v + '/Pixel')
-          : probeEvt.get('volume_' + v + '/Pixel');
-        if (!pg) continue;
-        if (hasSensor && pg.get('delta_py')) {
-          const dpy = pg.get('delta_py').value;
-          const dpz = pg.get('delta_pz').value;
-          let pyS = readAttr(pg, 'py_start') || 0, pzS = readAttr(pg, 'pz_start') || 0;
-          let pyMax = pyS, pzMax = pzS;
-          for (let i = 0; i < dpy.length; i++) { pyS += dpy[i]; pzS += dpz[i]; if (pyS > pyMax) pyMax = pyS; if (pzS > pzMax) pzMax = pzS; }
-          if (pyMax + 1 > maxPyVal) maxPyVal = pyMax + 1;
-          if (pzMax + 1 > maxPzVal) maxPzVal = pzMax + 1;
-        } else if (pg.get('center_py') || pg.get('group_center_py')) {
-          const f3 = !!pg.get('group_center_py');
-          const cpy = new Int16Array(pg.get(f3 ? 'group_center_py' : 'center_py').value);
-          const cpz = new Int16Array(pg.get(f3 ? 'group_center_pz' : 'center_pz').value);
-          for (let i = 0; i < cpy.length; i++) {
-            if (cpy[i] + 1 > maxPyVal) maxPyVal = cpy[i] + 1;
-            if (cpz[i] + 1 > maxPzVal) maxPzVal = cpz[i] + 1;
-          }
-        }
-      }
-      numPy = Math.ceil(maxPyVal / 100) * 100;
-      numPz = Math.ceil(maxPzVal / 100) * 100;
+      const shape = cfg.attrs['pixel_shape'].value;   // (n_volumes, 2): py, pz
+      numPy = Number(shape[0]); numPz = Number(shape[1]);
       for (let v = 0; v < nVolumes; v++) numWires.push([numPy, numPz, numPy]);
     } else {
+      nPlanes = nwRaw.length / nVolumes;
       for (let v = 0; v < nVolumes; v++) {
         const row = [];
         for (let p = 0; p < nPlanes; p++) row.push(nwRaw[v * nPlanes + p]);
         numWires.push(row);
       }
     }
-    // Read volume ranges (n_volumes, 3, 2) in mm
-    let volRanges = null;
-    const vrDs = runF.get('config/volume_ranges');
-    if (vrDs) {
-      const vr = new Float32Array(vrDs.value);
-      volRanges = [];
-      for (let v = 0; v < nVolumes; v++) {
-        const r = [];
-        for (let ax = 0; ax < 3; ax++) r.push([vr[(v*3+ax)*2], vr[(v*3+ax)*2+1]]);
-        volRanges.push(r);
-      }
+    // Volume ranges (n_volumes, 3, 2) in mm
+    const vr = new Float32Array(cfg.get('volume_ranges').value);
+    const volRanges = [];
+    for (let v = 0; v < nVolumes; v++) {
+      const r = [];
+      for (let ax = 0; ax < 3; ax++) r.push([vr[(v*3+ax)*2], vr[(v*3+ax)*2+1]]);
+      volRanges.push(r);
     }
-    // Read drift velocity from sensor or inst config
-    const cfgSrc = hasSensor ? sensorF.get('config') : hitsF.get('config');
-    const vCmUs = readAttr(cfgSrc, 'velocity_cm_us') || 0.16;
-    velocityMmUs = vCmUs * 10;
-    const timeStepUs = readAttr(cfgSrc, 'time_step_us') || 0.5;
+    velocityMmUs = readAttr(cfg, 'velocity_cm_us') * 10;
+    const timeStepUs = readAttr(cfg, 'time_step_us');
 
-    // Compute per-volume anode positions and drift directions from ranges
-    // Vol with x_max <= 0: anode at x_min (drift toward -x), drift_dir = -1
-    // Vol with x_min >= 0: anode at x_max (drift toward +x), drift_dir = +1
-    volAnodes = []; volDriftDirs = [];
-    if (volRanges) {
-      for (let v = 0; v < nVolumes; v++) {
-        const xMin = volRanges[v][0][0], xMax = volRanges[v][0][1];
-        if (xMax <= 0) { volAnodes.push(xMin); volDriftDirs.push(-1); }
-        else { volAnodes.push(xMax); volDriftDirs.push(1); }
-      }
-    }
+    // Anode: x_local = drift_direction * (x_anode - x) >= 0 inside the volume,
+    // so the anode is at x_max for drift_direction +1 and at x_min for -1.
+    volDriftDirs = Array.from(cfg.attrs['drift_direction'].value, Number);
+    volAnodes = volDriftDirs.map((d, v) => d > 0 ? volRanges[v][0][1] : volRanges[v][0][0]);
 
     // Mount optical file if present
     if (manifest.optical) {
@@ -790,7 +570,7 @@ self.onmessage = async function(e) {
     const readoutWindowUs = maxTime * timeStepUs;
     self.postMessage({ action: 'ready', nEvents, maxTime, nVolumes, numWires, planeLabels, volRanges,
       velocityMmUs, volAnodes, volDriftDirs, timeStepUs, readoutWindowUs,
-      hasLabl, hasOptical, optConfig, isPixel, numPy, numPz });
+      hasOptical, optConfig, isPixel, numPy, numPz });
   } else if (action === 'loadEvent') {
     const d = decodeEvent(e.data.idx);
     self.postMessage({ action: 'eventLoaded', ...d }, collectTransfers(d));
