@@ -401,18 +401,54 @@ def _offsets(values, centers):
     return d.astype(np.int8 if lim <= 127 else np.int16)
 
 
-def encode_hits(gids, coords, charges, threshold):
-    """One plane's hits: entries above threshold, sorted by group (format 3).
+def select_hits3(raw, vol, num_time, threshold_adc, hits_threshold):
+    """One plane's hits entries to store (format 3): (gids, coords, charges).
 
-    coords: {name: index array} e.g. wire/time or py/pz/time. Charges are stored as
-    signed integers in units of threshold/16 (``charge_scale``). Each group has a
-    reference cell (its largest entry); the entries are offsets from it.
+    wire: ``|q| > hits_threshold``. pixel: a cell's entries sum to its sensor
+    value, so an entry is kept iff its cell's ``|sum| >= threshold_adc`` and
+    ``|q| > hits_threshold`` or it is the cell's largest-``|q|`` entry (ties: the
+    first, which is the lowest group id since the simulator emits a cell's
+    entries in ascending group id); see docs/production/data-formats.md.
+    ``raw`` is the simulator's ``(sk, tk, gid, ch, count, rowsums)`` for the
+    plane, ``vol`` its volume geometry. coords are wire/time or py/pz/time.
     """
-    if not threshold > 0:
-        raise ValueError('hits need a threshold > 0: it sets the charge unit')
-    keep = np.abs(charges) > threshold
-    gids, charges = gids[keep], charges[keep]
-    coords = {k: v[keep] for k, v in coords.items()}
+    sk, tk, gid, ch, count, _ = raw
+    n = int(count)
+    s, t, g, q = (np.asarray(x[:n]) for x in (sk, tk, gid, ch))
+    mag = np.abs(q)
+    if vol.readout_type == 'wire':
+        keep = mag > hits_threshold
+        coords = {'wire': s, 'time': t}
+    else:
+        num_pz = vol.pixel_shape[1]
+        coords = {'py': s // num_pz, 'pz': s % num_pz, 'time': t}
+        keep = np.zeros(n, dtype=bool)
+        if n:
+            cell = s.astype(np.int64) * num_time + t
+            order = np.argsort(cell, kind='stable')
+            cell, m = cell[order], mag[order]
+            new = np.ones(n, dtype=bool)
+            new[1:] = cell[1:] != cell[:-1]
+            start = np.flatnonzero(new)
+            label = np.cumsum(new) - 1
+            on = np.abs(np.add.reduceat(q[order], start)) >= threshold_adc
+            at_peak = np.flatnonzero(m == np.maximum.reduceat(m, start)[label])
+            largest = at_peak[np.searchsorted(at_peak, start)]
+            kept = on[label] & (m > hits_threshold)
+            kept[largest[on]] = True
+            keep[order] = kept
+    return g[keep], {k: v[keep] for k, v in coords.items()}, q[keep]
+
+
+def encode_hits(gids, coords, charges, unit):
+    """One plane's hits entries, sorted by group (format 3).
+
+    coords: {name: index array} e.g. wire/time or py/pz/time. Charges are stored
+    as signed integers in units of ``unit`` (the dataset's ``scale_factor``). Each
+    group has a reference cell (its largest entry); the entries are offsets from it.
+    """
+    if not unit > 0:
+        raise ValueError('hits need a charge unit > 0')
     order = np.argsort(gids, kind='stable')
     gids, charges = gids[order], charges[order]
     coords = {k: v[order] for k, v in coords.items()}
@@ -430,7 +466,6 @@ def encode_hits(gids, coords, charges, threshold):
         c = v[ref].astype(np.int16)
         out[f'group_center_{k}'] = c
         out[f'offset_{k}'] = _offsets(v, c[label])
-    unit = threshold / 16.0
     out['charge'] = np.round(charges.astype(np.float64) / unit).astype(np.int32)
     return out
 

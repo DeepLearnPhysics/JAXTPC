@@ -7,7 +7,7 @@ import pytest
 
 from production import stepfile
 from production.load import load_hits3, load_step3, load_step_deposit
-from production.save import encode_hits, save_event_hits3, save_event_step_deposit
+from production.save import encode_hits, save_event_hits3, save_event_step_deposit, select_hits3
 from tools.loader import compute_group_ids
 
 RANGES = (((-20., 0.), (-20., 20.), (-20., 20.)), ((0., 20.), (-20., 20.), (-20., 20.)))
@@ -73,7 +73,7 @@ def test_hits_roundtrip(tmp_path, readout):
     gid = rng.integers(1, 40, n)
     co = {k: (gid * 20 + rng.integers(-200, 200, n)).astype(np.int32) for k in names}   # offsets > int8
     q = rng.normal(0, 60, n).astype(np.float32)
-    enc = encode_hits(gid, co, q, T)
+    enc = encode_hits(gid, co, q, T / 16)
     assert enc['offset_time'].dtype == np.int16
     cfg = SimpleNamespace(plane_names=((('U',) if readout == 'wire' else ('Pixel',)),),
                           volumes=(SimpleNamespace(readout_type=readout),))
@@ -82,20 +82,80 @@ def test_hits_roundtrip(tmp_path, readout):
         save_event_hits3(f, 'entry_000000', {(0, 0): enc}, deposits(3), 0, T, cfg, event_id=7,
                          attrs={'job_id': 0, 'job_event': 7})
     got = load_hits3(p, 'entry_000000')[(0, cfg.plane_names[0][0])]
-    keep = np.abs(q) > T
-    o = np.argsort(gid[keep], kind='stable')
-    assert np.array_equal(got['group'], gid[keep][o])
+    o = np.argsort(gid, kind='stable')
+    assert np.array_equal(got['group'], gid[o])
     for k in names:
-        assert np.array_equal(got[k], co[k][keep][o])
-    assert np.abs(got['charge'] - q[keep][o]).max() <= T / 32 + 1e-4
+        assert np.array_equal(got[k], co[k][o])
+    assert np.abs(got['charge'] - q[o]).max() <= T / 32 + 1e-4
 
 
-def test_hits_empty_and_threshold():
+def test_hits_empty_and_unit():
     e = np.zeros(0, np.int32)
     enc = encode_hits(e, {'wire': e, 'time': e}, e.astype(np.float32), 10.0)
     assert all(len(v) == 0 for v in enc.values())
     with pytest.raises(ValueError):
         encode_hits(e, {'wire': e, 'time': e}, e.astype(np.float32), 0.0)
+
+
+NPY, NPZ, NT = 40, 50, 100
+PIX = SimpleNamespace(readout_type='pixel', pixel_shape=(NPY, NPZ))
+
+
+def raw_tuple(py, pz, t, gid, q, pad=7):
+    """The simulator's (sk, tk, gid, ch, count, rowsums), with junk after count."""
+    junk = lambda a, v: np.r_[a, np.full(pad, v)].astype(a.dtype)
+    return (junk(np.asarray(py) * NPZ + pz, 2**30), junk(np.asarray(t), 0),
+            junk(np.asarray(gid), 0), junk(np.asarray(q, np.float32), 99.0), len(q), None)
+
+
+def test_select_pixel_rule():
+    rng = np.random.default_rng(3)
+    n = 6000
+    py, pz, t = rng.integers(0, 6, n), rng.integers(0, 5, n), rng.integers(0, 30, n)
+    gid = rng.integers(1, 300, n)
+    q = rng.normal(0, 8, n).astype(np.float32)          # bipolar, many below t2
+    g, co, qq = select_hits3(raw_tuple(py, pz, t, gid, q), PIX, NT, 20.0, 10.0)
+    cell = (co['py'] * NPZ + co['pz']) * NT + co['time']
+    allcell = (py * NPZ + pz) * NT + t
+    u, inv = np.unique(allcell, return_inverse=True)
+    sensor = u[np.abs(np.bincount(inv, weights=q)) >= 20.0]   # the pixel sensor cells
+    assert len(sensor) > 50
+    assert np.array_equal(np.unique(cell), sensor)          # every sensor cell, none off it
+    on = np.isin(allcell, sensor)
+    assert len(qq) == (on & (np.abs(q) > 10)).sum() + sum(
+        not (np.abs(q[allcell == c]) > 10).any() for c in sensor)
+    for c in sensor[:200]:                    # below t2: only the cell's largest, alone
+        m = cell == c
+        if (np.abs(qq[m]) <= 10).any():
+            assert m.sum() == 1 and np.abs(qq[m][0]) == np.abs(q[allcell == c]).max()
+
+
+def test_select_pixel_negative_and_ties():
+    # cell A: |q| 6 three times (a tie: the first entry is kept), sum 9 >= t1 5;
+    # cell B: one entry above t2; cell C: sum 4 < t1, nothing kept
+    py, pz, t = [1, 1, 1, 1, 3, 2], [2, 2, 2, 2, 0, 0], [7, 7, 7, 7, 4, 4]
+    gid = [2, 5, 9, 4, 1, 3]
+    q = [-6.0, 6.0, 6.0, 3.0, 25.0, 4.0]
+    g, co, qq = select_hits3(raw_tuple(py, pz, t, gid, q), PIX, NT, 5.0, 10.0)
+    assert g.tolist() == [2, 1] and qq.tolist() == [-6.0, 25.0]
+
+
+def test_select_wire_and_empty():
+    w = SimpleNamespace(readout_type='wire')
+    g, co, qq = select_hits3(raw_tuple([0, 0], [3, 4], [1, 2], [1, 2], [30.0, 9.0]),
+                             w, NT, 20.0, 10.0)
+    assert g.tolist() == [1] and co['wire'].tolist() == [3]
+    g, co, qq = select_hits3(raw_tuple([], [], [], [], []), PIX, NT, 20.0, 10.0)
+    assert len(g) == 0 and set(co) == {'py', 'pz', 'time'}
+
+
+def test_kept_below_threshold_stores_nonzero():
+    # entries have |q| > inter_thresh >= t2/32 (run_batch checks it): never stored as 0
+    t2 = 10.0
+    q = np.array([t2 / 32 * 1.001, -t2 / 32 * 1.001], np.float32)
+    g, co, qq = select_hits3(raw_tuple([0, 0], [0, 1], [0, 0], [1, 2], q), PIX, NT, 0.3, t2)
+    assert len(qq) == 2
+    assert (encode_hits(g, co, qq, t2 / 16)['charge'] != 0).all()
 
 
 def test_step_deposit(tmp_path):

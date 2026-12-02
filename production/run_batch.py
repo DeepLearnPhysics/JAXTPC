@@ -54,6 +54,7 @@ from tools.simulation import DetectorSimulator
 from tools.config import create_track_hits_config
 from tools.geometry import generate_detector
 from tools.loader import ParticleStepExtractor, build_deposit_data, compute_interaction_ids
+from tools.output import to_sparse
 
 from production.save import (
     input_file_record, write_input_files,
@@ -64,7 +65,7 @@ from production.save import (
 )
 from production.entries import entry_key
 from production.save import (
-    encode_hits, save_event_hits3, save_event_step_deposit, write_config3,
+    encode_hits, save_event_hits3, select_hits3, save_event_step_deposit, write_config3,
 )
 from production.stepfile import StepFileExtractor, is_step_file
 
@@ -325,7 +326,9 @@ def main():
                         help='Charge threshold for per-particle hits at CSR encode '
                              '(YAML key: corr_threshold). Units: ENC for wire (signed, '
                              'chs > t), ADC for pixel (|chs| > t, bipolar). Readout-aware '
-                             'default: 1.0 ADC (pixel), 25.0 ENC (wire).')
+                             'default: 1.0 ADC (pixel), 25.0 ENC (wire). Step file input: '
+                             'also sets the charge unit (t/16); pixel hits are gated on the '
+                             'sensor (save.select_hits3, docs/production/data-formats.md).')
     parser.add_argument('--total-pad', type=int, default=500_000)
     parser.add_argument('--response-chunk', type=int, default=50_000,
                         help='Deposits per fori_loop batch (must divide total-pad)')
@@ -515,6 +518,14 @@ def main():
             and 'corr_threshold' not in prod_cfg):
         args.hits_threshold = 25.0
         print('  NOTE: wire readout — corr_threshold default → 25.0 ENC')
+    # format 3 pixel hits keep each sensor cell's largest entry even below
+    # hits_threshold (save.select_hits3). Every entry has |q| > inter_thresh, so it
+    # stores a nonzero charge in units of hits_threshold/16 if this holds.
+    if (step_input and readout_type == 'pixel'
+            and args.inter_thresh < args.hits_threshold / 32):
+        raise SystemExit('ERROR: pixel step file input needs --inter-thresh >= '
+                         '--hits-threshold / 32 (the stored charge unit is '
+                         'hits_threshold / 16)')
 
     track_config = create_track_hits_config(
         max_keys=args.max_keys, hits_chunk_size=hits_chunk,
@@ -668,7 +679,6 @@ def main():
             _tid = threading.get_ident() & 0xFFFF
             _t_enter = time.time()
         if _PROFILE_SAVE: _t0 = time.time()
-        from tools.output import to_sparse
         _sparse = to_sparse(response_payload, cfg, threshold_adc=threshold_adc)
         response_np = {}
         for _k, _v in _sparse.items():
@@ -689,14 +699,10 @@ def main():
                 vol_idx, plane_idx = plane_key
                 sk, tk, gid, ch, count, _ = raw
                 if step_input:
-                    P = int(count)
-                    s, t, g_, q = (np.asarray(x[:P]) for x in (sk, tk, gid, ch))
-                    if cfg.volumes[vol_idx].readout_type == 'pixel':
-                        num_pz = cfg.volumes[vol_idx].pixel_shape[1]
-                        coords = {'py': s // num_pz, 'pz': s % num_pz, 'time': t}
-                    else:
-                        coords = {'wire': s, 'time': t}
-                    hits_data[plane_key] = encode_hits(g_, coords, q, args.hits_threshold)
+                    hits_data[plane_key] = encode_hits(
+                        *select_hits3(raw, cfg.volumes[vol_idx], cfg.num_time_steps,
+                                      threshold_adc, args.hits_threshold),
+                        args.hits_threshold / 16.0)
                 elif cfg.volumes[vol_idx].readout_type == 'pixel':
                     num_pz = cfg.volumes[vol_idx].pixel_shape[1]
                     hits_data[plane_key] = encode_correspondence_csr_pixel(
