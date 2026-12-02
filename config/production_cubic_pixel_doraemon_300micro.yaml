@@ -9,5 +9,5 @@ maxg: 140000
 maxg_medium: 50000
 inter_thresh: 1.0
 threshold_adc: 7.0
-corr_threshold: 1.0
+hits_threshold: 1.0
 max_buckets: 1000

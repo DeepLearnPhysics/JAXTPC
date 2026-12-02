@@ -41,7 +41,6 @@ gpu = ["jax[cuda12]>=0.4,<0.7"]
 [project.scripts]
 jaxtpc-batch = "production.run_batch:main"
 jaxtpc-setup-production = "profiler.setup_production:main"
-jaxtpc-make-labl = "production.make_labl:main"
 jaxtpc-viewer = "viewer.serve_viewer:main"
 jaxtpc-export-gif = "viewer.export_gif:main"
 

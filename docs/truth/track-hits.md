@@ -138,9 +138,8 @@ track_hits[(0, 2)]['labeled_track_ids']   # dominant track id per sensor cell
 
 ## See also
 
-- [Data formats](../production/data-formats.md) — how groups, `qs_fractions`,
-  and `group_to_track` land in production `hits/` files (1-based groups, CSR
-  encoding).
+- [Data formats](../production/data-formats.md) — how the groups land in
+  production `hits/` and `step_deposit/` files (1-based ids per volume).
 - [`segments_closure.ipynb`](https://github.com/DeepLearnPhysics/JAXTPC/blob/main/notebooks/reco/segments_closure.ipynb)
   — group→track closure on a synthetic event.
 - [Execution paths](../architecture/execution-paths.md) — where track-hits sits

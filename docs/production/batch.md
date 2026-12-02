@@ -1,8 +1,8 @@
 # Batch pipeline
 
-`production/run_batch.py` is the batch driver: it reads particle step data,
-runs the GPU simulation event by event, and writes the structured HDF5 output
-described in [data formats](data-formats.md). It is built for throughput —
+`production/run_batch.py` is the batch driver: it reads edep-sim step files,
+runs the GPU simulation event by event, and writes the sensor, hits and
+step_deposit files described in [data formats](data-formats.md). It is built for throughput —
 loading, simulating, and saving all overlap across threads so the GPU stays
 busy.
 
@@ -10,8 +10,8 @@ The pipeline is installed as a console script, so these two invocations are
 equivalent:
 
 ```bash
-jaxtpc-batch --data events.h5 --events 100 --dataset myrun --outdir output/
-python3 production/run_batch.py --data events.h5 --events 100 --dataset myrun --outdir output/
+jaxtpc-batch --data step.h5 --merge-output run0 --events 100 --dataset myrun --outdir output/
+python3 production/run_batch.py --data step.h5 --merge-output run0 --events 100 --dataset myrun --outdir output/
 ```
 
 Run from the repository root (the script inserts the repo root on `sys.path`
@@ -28,13 +28,13 @@ and emits a config so you don't have to guess:
 ```bash
 # 1. Profile the data (CPU scan + a short GPU probe) → a production config YAML
 python3 -m profiler.setup_production \
-    --data events.h5 \
+    --data step.h5 \
     --config config/cubic_wireplane_config.yaml \
     -o config/production_cubic_wireplane_config.yaml
 
 # 2. Run the batch with that config
 jaxtpc-batch \
-    --data events.h5 \
+    --data step.h5 --merge-output run0 \
     --config config/cubic_wireplane_config.yaml \
     --production-config config/production_cubic_wireplane_config.yaml \
     --dataset myrun --outdir output/
@@ -43,8 +43,9 @@ jaxtpc-batch \
 `--production-config` fills every capacity/threshold field that you did **not**
 pass explicitly on the CLI. Precedence is: **explicit CLI flag > production
 config > argparse default** — so you can load a config and still override one
-knob for an experiment. See [the profiler page](profiler.md) for what each
-script measures.
+knob for an experiment. The config's `detector_config` must be the `--config`
+file, and any key the driver does not know is an error. See
+[the profiler page](profiler.md) for what each script measures.
 
 ## CLI flags
 
@@ -55,19 +56,21 @@ The flags below are the ones that matter for a production run. Run
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--data` | `mpvmpr_20.h5` | Input HDF5 file(s), directory(ies), or glob(s). Multiple sources are processed sequentially in one process. |
+| `--data` | required | Input step file(s), directory(ies), or glob(s), processed in order into one output file set. |
+| `--merge-output` | required | Output name: `{outdir}/{role}/{dataset}_{role}_NAME.h5`. |
 | `--config` | `config/cubic_wireplane_config.yaml` | Detector geometry/physics YAML. |
 | `--production-config` | none | Load profiler-tuned capacities + thresholds. |
 | `--dataset` | `sim` | Filename prefix for all output files. |
-| `--outdir` | `.` | Output root; `sensor/`, `step/`, `hits/`, `logs/` subdirs are created under it. |
-| `--events` | all | Cap the number of events per source file. |
-| `--events-per-file` | 1000 | Events per output HDF5 file (splits large sources). |
+| `--outdir` | `.` | Output root; `sensor/`, `hits/`, `step_deposit/`, `logs/` subdirs are created under it. |
+| `--events` | all | Cap the number of events per input file. |
+| `--event-id-offset` | 0 | Inputs without `/dprod/events`: added to the running entry index to make `event_id`. |
+| `--production-version` | none | Recorded in the output config. |
 | `--codec` | `blosc-zstd` | Output compression codec (see note below). |
 
 ### Physics toggles
 
 The defaults are: intrinsic noise **off**, coherent noise **off**, electronics
-**off**, digitization **on**, track hits **on**.
+**off**, digitization **on**. Track hits always run (they make the hits file).
 
 | Flag | Effect |
 |---|---|
@@ -75,7 +78,6 @@ The defaults are: intrinsic noise **off**, coherent noise **off**, electronics
 | `--coherent` | Enable coherent, per-group noise (numpy, off-JIT). |
 | `--electronics` | Enable the RC⊗RC electronics response. |
 | `--no-digitize` | Disable ADC digitization (sensor `values` stay `float32` ADC). |
-| `--no-track-hits` | Skip the per-particle decomposition (no `hits/` file). Ignored for pixel readout, which requires track hits. |
 | `--sce PATH` | Apply space-charge E-field distortions from an SCE map. |
 
 ### Capacities & thresholds
@@ -91,17 +93,18 @@ Prefer setting these through `--production-config`. See
 | `--max-keys` | 4,000,000 | Track-hits cell budget per plane. |
 | `--maxg` | 200,000 | Box path: group-bucket capacity per event-volume. |
 | `--maxg-medium` | none | Enable tiered routing (see below). |
-| `--inter-thresh` | 1.0 | In-JIT track-hits pruning threshold. Units: ENC (wire) / ADC (pixel). |
-| `--hits-threshold` | 1.0 → 25.0 (wire) | Charge cut for `hits/` CSR entries (YAML key `corr_threshold`). Wire default is bumped to 25.0 ENC. |
-| `--threshold-adc` | 2.0 | Sparse sensor threshold (ADC). |
+| `--inter-thresh` | 1.0 | In-JIT track-hits pruning threshold. Units: ENC (wire) / pixel value unit (pixel). |
+| `--hits-threshold` | required | Charge cut for hits entries (production-config key `hits_threshold`); also sets the stored charge unit, `hits_threshold / 16`. See [which entries are stored](data-formats.md#hits). |
+| `--threshold-adc` | 2.0 | Sparse sensor threshold (ADC for wire, pixel value unit for pixel). |
 | `--bucketed` | off | Wire-only bucketed accumulation (memory saver). |
 | `--max-buckets` | 1,000 | Active buckets per plane in bucketed mode. |
 
 !!! note "Units differ by readout"
     `--inter-thresh` and `--hits-threshold` mean **ENC (electrons)** for wire
-    readout and **ADC** for pixel readout — the wire kernel is a dimensionless
+    readout and the **pixel value unit** (mean induced current, electron/µs;
+    config `pixel_units`) for pixel readout — the wire kernel is a dimensionless
     field-impulse fraction applied before electronics, while the pixel kernel
-    bakes in the chip gain. See [units](../physics/units.md).
+    gives the induced current. See [units](../physics/units.md).
 
 ### Threading
 
@@ -109,12 +112,8 @@ Prefer setting these through `--production-config`. See
 |---|---|---|
 | `--workers` | 2 | Save worker threads (0 = serial save on the main thread). |
 | `--read-workers` | 1 | Parallel reader/prefetch threads. |
-| `--per-worker-files` | off | Each save worker writes its own output file set (see below). |
 
-### Scale & resume
-
-Covered on the [scaling page](scaling.md): `--shard-id`, `--num-shards`,
-`--file-range`, `--skip-existing`.
+Running many processes is covered on the [scaling page](scaling.md).
 
 !!! note "Output codec"
     All datasets are compressed with `--codec` (default `blosc-zstd`, which is
@@ -127,20 +126,15 @@ Covered on the [scaling page](scaling.md): `--shard-id`, `--num-shards`,
 
 For each event the driver:
 
-1. **Loads** step data and builds a padded, grouped `DepositData` (deposits
-   split into volumes, grouped into runs of `--group-size` consecutive steps
-   per track, split on spatial gaps of `--gap-threshold` mm).
+1. **Loads** the event's steps and builds a padded, grouped `DepositData`
+   (steps split into volumes, grouped into runs of `--group-size` consecutive
+   steps per track, split on spatial gaps of `--gap-threshold` mm).
 2. **Simulates** the detector response on the GPU via
    `DetectorSimulator.process_event` — recombination, drift + lifetime
    attenuation, diffusion-convolved wire/pixel response, and (optionally)
    electronics, noise, digitization, and track-hit correspondence.
-3. **Saves** three file types — `sensor/`, `step/`, and (with track hits)
-   `hits/` — with the dense→sparse conversion and CSR encoding done off the
-   main thread.
-
-Output is organized into per-run subfolders when a run id can be resolved from
-the source path, e.g. `output/sensor/run_0000000042/myrun_sensor_0000.h5`;
-otherwise `run_unknown/` is used.
+3. **Saves** one entry to each of `sensor/`, `hits/` and `step_deposit/`, with
+   the sparse conversion and hits encoding done off the main thread.
 
 ## Threaded save architecture
 
@@ -148,7 +142,7 @@ The driver runs three roles concurrently so the GPU is the only bottleneck:
 
 ```text
 Reader threads  →  Main thread          →  Save workers
-(prefetch load)    (dispatch GPU sim)      (to_sparse + CSR encode + HDF5 write)
+(prefetch load)    (dispatch GPU sim)      (to_sparse + hits encode + HDF5 write)
 
 read_q ──▶ main loop ──▶ save_queue ──▶ worker 1 ─┐
                                     └─▶ worker 2 ─┤─▶ HDF5 (per-file locks)
@@ -165,30 +159,17 @@ read_q ──▶ main loop ──▶ save_queue ──▶ worker 1 ─┐
   `save_queue`. The expensive host pull (`to_sparse`) happens on the worker,
   not the main thread.
 - **Save workers.** `--workers` threads pull from `save_queue`, run
-  `to_sparse` + CSR encoding (numpy, GIL-free — these parallelize), and write
-  the HDF5.
-
-!!! warning "Per-file locks, not a single lock"
-    Earlier docs claimed a single file lock serialized all writes. The current
-    code uses **three separate locks** — `sen_lock`, `step_lock`, `hits_lock` —
-    one per output file. This lets one worker write the sensor file while
-    another writes step or hits, raising the write ceiling from
-    `1/(sensor+step+hits)` to `1/max(sensor, step, hits)`. Every worker takes
-    the locks in the same order (sensor → step → hits) and holds at most one at
-    a time, so there is no deadlock.
-
-**`--per-worker-files`.** With many CPU workers on a single GPU, even per-file
-locks can serialize the HDF5 writes. `--per-worker-files` gives each save
-worker its **own** output file set (suffixed `_wNN`) and its own uncontended
-lock trio, so writes run on separate cores. Output becomes N file sets per
-source that downstream readers consume as a group. Use it when the GPU is the
-ceiling and the save can't keep up otherwise.
+  `to_sparse` + hits encoding (numpy, GIL-free — these parallelize), and write
+  the HDF5. Each output file has its own lock, so one worker can write the
+  sensor file while another writes hits or step_deposit. Every worker takes
+  the locks in the same order (sensor → hits → step_deposit) and holds at most
+  one at a time, so there is no deadlock.
 
 !!! tip "Diagnose the pipeline"
     Set `JAXTPC_PROFILE_SAVE=1` to print per-worker phase timings (post/encode/
-    lockwait/write-sensor/write-step/write-hits) plus the save-queue depth from
-    the main loop — this tells you whether you are sim-bound, load-bound, or
-    save-bound.
+    lockwait/write-sensor/write-hits/write-step_deposit) — together with the
+    per-event `wait`/`sim`/`save` line this tells you whether you are sim-bound,
+    load-bound, or save-bound.
 
 ## Tiered routing (optional)
 
@@ -213,7 +194,6 @@ disabled by `--no-box`).
 
 - [Capacities & overflow](../concepts/capacities.md) — sizing `total_pad`,
   `max_keys`, `maxg`, and the overflow failure modes.
-- [Data formats](data-formats.md) — the on-disk sensor/step/hits/labl schema
-  and decode recipes.
+- [Data formats](data-formats.md) — the on-disk sensor/hits/step_deposit schema.
 - [Profiler](profiler.md) — how the production config is generated.
-- [Scaling](scaling.md) — sharding, resume, and running across many GPUs.
+- [Scaling](scaling.md) — running many processes, overflow logs.

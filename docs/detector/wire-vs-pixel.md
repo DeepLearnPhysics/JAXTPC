@@ -80,7 +80,7 @@ this is the footgun that bites most often:
 | Threshold | Wire | Pixel |
 |---|---|---|
 | `inter_thresh` | ENC | ADC |
-| `corr_threshold` / `hits_threshold` | ENC | ADC |
+| `hits_threshold` | ENC | ADC |
 | `threshold_adc` | ADC | ADC |
 
 The wire hits stage is ENC while the pixel hits stage is ADC, so a threshold set

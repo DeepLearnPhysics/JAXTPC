@@ -29,7 +29,7 @@ consumes.
 | `max_keys` | track-hits box-cell budget | Step 1 **charge-aware** estimate |
 | `response_chunk` / `hits_chunk` | `fori_loop` batch sizes (speed) | Step 2 GPU timing |
 | `inter_thresh` | in-JIT box-cell threshold (drives `max_keys`) | fixed 1.0 |
-| `threshold_adc` / `corr_threshold` | output thresholds | Step 4 (`--run-thresholds`) |
+| `threshold_adc` / `hits_threshold` | output thresholds | Step 4 (`--run-thresholds`) |
 
 Track-hits uses the **box** path by default
 (`create_track_hits_config(box_enabled=True)`).
@@ -46,7 +46,7 @@ steps 2–4 need the GPU; step 1 is a single CPU pass (parallel `--workers`).
 | 1. Combined scan | `total_pad`, `maxg`, box dims, **`max_keys`** | CPU |
 | 2. Chunk optimization | `response_chunk`, `hits_chunk` | GPU (one JIT per candidate) |
 | 3. maxg benchmark | `maxg_medium` (tiered-routing split) | GPU |
-| 4. Threshold analysis (`--run-thresholds`) | `corr_threshold`, `threshold_adc` | GPU |
+| 4. Threshold analysis (`--run-thresholds`) | `hits_threshold`, `threshold_adc` | GPU |
 
 The step-1 scan yields, in one pass: deposit counts → `total_pad` (max, or
 p99.9 with `--use-p999`); the n_groups distribution → `maxg` (p99.95,
@@ -114,7 +114,7 @@ output.
 | `compare_max_keys` | validate/calibrate the estimate vs the **actual box sim** | GPU |
 | `scan_values` | step-1 values (+ plots) patched into an existing config | CPU |
 | `find_optimal_chunks` | `response_chunk`, `hits_chunk` via divisor timing | GPU |
-| `threshold_analysis` | `corr_threshold`, `threshold_adc` from post-sim sweeps | GPU |
+| `threshold_analysis` | `hits_threshold`, `threshold_adc` from post-sim sweeps | GPU |
 
 ### `find_optimal_pad`
 Scans deposit counts across the dataset → `total_pad` (no sim).
@@ -160,7 +160,7 @@ Divisor search timed on the GPU → `response_chunk` (track-hits off) and
 at simulator construction).
 
 ### `threshold_analysis` — output thresholds (GPU)
-One sim, then post-process sweeps → `corr_threshold` (hits charge loss) and
+One sim, then post-process sweeps → `hits_threshold` (hits charge loss) and
 `threshold_adc` (sparse signal loss). Keeps the largest threshold that loses
 ≤1%.
 
@@ -181,24 +181,15 @@ hits_chunk: 28125
 max_keys: 9000000
 maxg: 110000          # group-bucket capacity (p99.95; rare overflow → reprocess)
 maxg_medium: 50000    # tiered routing: medium-tier maxg
-box_bpy: 8            # pixel per-group footprint dims  (wire: box_bw, box_btw)
-box_bpz: 8
-box_bt: 83
 inter_thresh: 1.0     # in-JIT box cell threshold   (ENC wire / ADC pixel)
 threshold_adc: 2.0    # sparse sensor output cutoff (ADC, both readouts)
-corr_threshold: 25.0  # hits CSR cutoff             (ENC wire / ADC pixel)
+hits_threshold: 25.0  # hits cutoff + charge unit/16 (ENC wire / pixel value unit)
 max_buckets: 1000     # bucketed tile capacity (unused for pixel)
 ```
 
-!!! warning "The hits cutoff key is `corr_threshold`, not `hits_threshold`"
-    Older docs referred to a `hits_threshold` YAML key. The real
-    production-config key is **`corr_threshold`** — the charge cutoff applied
-    when CSR-encoding the hits file. Groups whose peak falls below it write no
-    plane entries (`production/save.py`).
-
 ## Thresholds differ by readout
 
-- `inter_thresh` and `corr_threshold` are in **ENC (electrons)** for wire but
+- `inter_thresh` and `hits_threshold` are in **ENC (electrons)** for wire but
   **ADC** for pixel.
 - `threshold_adc` is **ADC** for both.
 

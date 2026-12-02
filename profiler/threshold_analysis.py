@@ -365,7 +365,7 @@ def main():
         from profiler.production_config import update_config
         updates = {}
         if args.save_corr is not None:
-            updates['corr_threshold'] = args.save_corr
+            updates['hits_threshold'] = args.save_corr
         if args.save_adc is not None:
             updates['threshold_adc'] = args.save_adc
         if updates:

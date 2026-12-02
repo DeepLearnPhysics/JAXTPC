@@ -68,8 +68,9 @@ correction `β_eff(φ)` so tracks parallel to the E-field recombine more. See
 ## G
 
 **Group** — A run of consecutive deposits of one track (split on spatial gaps),
-the unit of the box track-hits path. **Group ids in production `hits/` files are
-1-based** — entry `group_to_track[0]` is unused. Groups never span volumes.
+the unit of the box track-hits path. **Group ids are 1-based per volume** —
+entry `group_to_track[0]` is unused, and production `hits/` and `step_deposit/`
+files use the same ids. Groups never span volumes.
 
 **`group_to_track`** — Per-volume numpy lookup mapping a `group_id` back to its
 Geant4 track id (kept on the host, outside JIT).

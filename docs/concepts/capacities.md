@@ -164,7 +164,7 @@ config, the simulator fills them in via `compute_box_dims`.
 2. **Chunk optimization (GPU)** → `response_chunk`, `hits_chunk` (timed, kept
    divisible).
 3. **`maxg` benchmark (GPU)** → `maxg_medium` for tiered routing.
-4. **Threshold analysis (GPU, optional)** → `corr_threshold`, `threshold_adc`.
+4. **Threshold analysis (GPU, optional)** → `hits_threshold`, `threshold_adc`.
 
 See [profiler](../production/profiler.md) for the per-script breakdown and
 `compare_max_keys` for validating/calibrating the `max_keys` estimate on your
@@ -176,7 +176,7 @@ Two of the config values here are thresholds whose **units depend on the
 readout**, which is a common source of confusion:
 
 - `inter_thresh` (the in-JIT box-cell cutoff that drives `max_keys`) and
-  `corr_threshold` (the hits CSR cutoff) are in **ENC (electrons)** for wire but
+  `hits_threshold` (the hits cutoff) are in **ENC (electrons)** for wire but
   **ADC** for pixel.
 - `threshold_adc` (the sparse sensor cutoff) is **ADC** for both.
 

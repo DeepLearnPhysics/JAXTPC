@@ -711,7 +711,7 @@ def main():
         'maxg': maxg,
         'inter_thresh': 1.0,
         'threshold_adc': chosen_adc,
-        'corr_threshold': chosen_corr,
+        'hits_threshold': chosen_corr,
         'max_buckets': max_buckets,
     }
     if maxg_medium is not None:

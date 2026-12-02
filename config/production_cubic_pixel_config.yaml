@@ -6,5 +6,5 @@ hits_chunk: 5000
 max_keys: 7400000
 inter_thresh: 1.0
 threshold_adc: 7.0
-corr_threshold: 1.0
+hits_threshold: 1.0
 max_buckets: 0

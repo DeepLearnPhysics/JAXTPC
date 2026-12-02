@@ -16,8 +16,6 @@ import numpy as np
 
 from production.entries import entry_key
 
-FORMAT_VERSION = 3
-
 
 def is_step_file(path):
     with h5py.File(path, 'r') as f:
@@ -29,18 +27,6 @@ def read_step(f, index):
     g = f[entry_key(index)]
     out = {k: g[k][()] for k in ('t', 'de', 'dx', 'theta', 'phi', 'p', 'track_id')}
     out['positions_mm'] = g['positions'][()].astype(np.float32)
-    return out
-
-
-def volume_of(positions_mm, ranges_cm):
-    """Volume index per row (-1 outside), as build_deposit_data assigns it."""
-    pos_cm = np.asarray(positions_mm, dtype=np.float32) / 10.0
-    out = np.full(len(pos_cm), -1, dtype=np.int32)
-    for v, r in enumerate(ranges_cm):
-        m = np.ones(len(pos_cm), dtype=bool)
-        for ax in range(3):
-            m &= (pos_cm[:, ax] >= r[ax][0]) & (pos_cm[:, ax] < r[ax][1])
-        out[m] = v
     return out
 
 
@@ -60,10 +46,14 @@ def group_runs(group_ids):
 
 
 class StepFileExtractor:
-    """Open step file; the counterpart of ParticleStepExtractor."""
+    """An open step file: event count and DepositData of each event."""
 
     def __init__(self, path):
         self.file = h5py.File(path, 'r')
+
+    @property
+    def n_events(self):
+        return self.file['event/geant4'].shape[0]
 
     def close(self):
         self.file.close()

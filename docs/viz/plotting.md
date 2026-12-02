@@ -15,7 +15,7 @@ geometry — number of wires/pixels per plane, time-step, sampling window.
     Wire signal plots label the colorbar **Signal (ADC)** and take thresholds in
     **ENC (electrons)**; pixel plots are in **ADC** throughout. The wire vs pixel
     unit split is by design — see [units](../physics/units.md) for the full
-    threshold-units table (`inter_thresh` / `corr_threshold` / `threshold_adc`).
+    threshold-units table (`inter_thresh` / `hits_threshold` / `threshold_adc`).
 
 ## The sparse / dense input contract
 

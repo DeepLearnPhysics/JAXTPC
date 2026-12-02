@@ -31,13 +31,12 @@ JAXTPC/
 │   ├── utils.py                  # SCE map HDF5 I/O
 │   └── responses/                # Pre-computed wire response kernels (U/V/Y NPZ)
 ├── production/                   # Batch production pipeline
-│   ├── run_batch.py              # Batch simulation with threaded save workers
-│   ├── save.py                   # HDF5 writers (sensor/step/hits, delta + CSR encoding)
+│   ├── run_batch.py              # Step files → sensor, hits, step_deposit (threaded save)
+│   ├── save.py                   # HDF5 writers (config, sensor, hits, step_deposit)
 │   ├── load.py                   # HDF5 readers + minimal viz config builder
-│   ├── make_labl.py              # Per-track label writer (labl files)
-│   ├── view_production.ipynb     # Visualize production output
-│   ├── README.md                 # Pipeline docs, CLI flags, output schema
-│   └── RUN_PRODUCTION.md         # End-to-end production run guide
+│   ├── stepfile.py               # edep-sim step file input, group runs
+│   ├── entries.py                # Entry naming + event identity attributes
+│   └── README.md                 # Pipeline overview
 ├── profiler/                     # Production parameter optimization
 │   ├── setup_production.py       # Auto-tune total_pad, chunks, max_keys
 │   ├── find_optimal_pad.py       # Scan data for max deposits per volume
@@ -141,12 +140,13 @@ track_hits = simulator.finalize_track_hits(track_hits_raw)
 ### Production batch
 
 ```bash
-python3 production/run_batch.py --data events.h5 --events 1000 --bucketed --workers 2
-python3 production/run_batch.py --data events.h5 --config config/dune_ndlar_config.yaml \
-    --total-pad 70000 --response-chunk 10000 --bucketed
+python3 production/run_batch.py --data step.h5 --merge-output run0 \
+    --config config/cubic_wireplane_config.yaml \
+    --production-config config/production_cubic_wireplane_config.yaml --workers 2
 ```
 
-See `production/README.md` for pipeline details, CLI flags, and output schema.
+See `docs/production/batch.md` for the driver and its flags, and
+`docs/production/data-formats.md` for the output schema.
 
 ### Differentiable path
 
