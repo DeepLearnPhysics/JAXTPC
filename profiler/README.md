@@ -16,7 +16,7 @@ python3 -m profiler.setup_production --data run_dir/ \
     -o config/production_pixel.yaml
 
 # Use it in production
-python3 production/run_batch.py --data events.h5 \
+python3 production/run_batch.py --data step.h5 --merge-output run0 \
     --config config/cubic_pixel_config.yaml \
     --production-config config/production_pixel.yaml
 ```
@@ -35,12 +35,11 @@ when any of these change:
 | Detector YAML (pitch, drift, readout window, response) | `max_keys`, box dims, chunks |
 | Group definition (`--group-size`, `--gap-threshold`) | `maxg`, box dims; pass the same values to `run_batch` |
 
-The input is the edep-sim HDF5 schema read by `tools/loader.py`
-(`pstep/lar_vol`, one entry per event). Convert other Geant4 output to it first;
-`x`/`y`/`z` (or `position`) and `dx` in mm, `de` in MeV, `t` in ns, plus `theta`,
-`phi`, `track_id`, `pdg` and `ancestor_track_id`. A missing field is filled with a
-default (zeros; ones for `track_id`), not reported. Positions must be in the detector YAML's frame: deposits
-outside every volume are dropped without a message.
+The input is the edep-sim step file read by `tools/loader.py:StepFile` (one
+`entry_NNNNNN` group per event: `positions` and `dx` in mm, `de` in MeV, `t` in
+ns, `theta`, `phi`, `p`, `track_id`), the same file `run_batch` reads. Positions
+must be in the detector YAML's frame: deposits outside every volume are dropped
+without a message.
 
 1. **Scan and benchmark** on files spread over the whole sample, not the first
    few (capacities are set by rare large events):

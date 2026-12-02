@@ -21,7 +21,7 @@ JAXTPC/
 │   ├── noise.py                  # Intrinsic noise generation (MicroBooNE model)
 │   ├── track_hits.py             # Group-based track labeling + Q_s fractions
 │   ├── efield_distortions.py     # Space charge effects (SCE maps, trilinear interpolation)
-│   ├── loader.py                 # HDF5 I/O, volume splitting, local coord transform
+│   ├── loader.py                 # Step file input, volume splitting, local coord transform
 │   ├── output.py                 # Format conversion (dense ↔ sparse ↔ bucketed)
 │   ├── visualization.py          # Wire signal / track label / diffused charge plotting
 │   ├── particle_generator.py     # Differentiable muon track generation
@@ -34,7 +34,6 @@ JAXTPC/
 │   ├── run_batch.py              # Step files → sensor, hits, step_deposit (threaded save)
 │   ├── save.py                   # HDF5 writers (config, sensor, hits, step_deposit)
 │   ├── load.py                   # HDF5 readers + minimal viz config builder
-│   ├── stepfile.py               # edep-sim step file input, group runs
 │   ├── entries.py                # Entry naming + event identity attributes
 │   └── README.md                 # Pipeline overview
 ├── profiler/                     # Production parameter optimization
@@ -124,7 +123,7 @@ simulator = DetectorSimulator(
 )
 
 # Load event (deposits are automatically transformed to local coordinates)
-deposits = load_event('data.h5', simulator.config, event_idx=0)
+deposits = load_event('step.h5', simulator.config, event_idx=0)   # edep-sim step file
 
 # Run simulation
 response_signals, track_hits_raw, deposits = simulator.process_event(

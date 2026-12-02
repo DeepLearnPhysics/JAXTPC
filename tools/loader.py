@@ -1,8 +1,13 @@
 """
-Particle step data loading and preprocessing for LArTPC simulation.
+Step loading and preprocessing for LArTPC simulation.
 
-Handles HDF5 I/O, group ID assignment for segment correspondence,
-and side-splitting with fixed-size padding for JIT compilation.
+Reads edep-sim step files, assigns group IDs for segment correspondence, and
+splits deposits by volume with fixed-size padding for JIT compilation.
+
+A step file (``/edep/db/set/stepTruth true``) has a ``schema`` group with
+``role = 'step'`` and one group per event, ``entry_NNNNNN``, with flat arrays,
+rows track by track: ``positions`` (N, 3) float32 mm, ``t`` (ns), ``de`` (MeV),
+``dx`` (mm), ``theta``, ``phi``, ``p``, ``track_id``.
 """
 
 import h5py
@@ -11,498 +16,58 @@ import numpy as np
 
 from tools.config import DepositData, VolumeDeposits
 
-
-def compute_interaction_ids(file, event_idx, root_track_ids=None,
-                            particle_track_ids=None, particle_parent_ids=None):
-    """Map each step to its interaction_id via ancestor → primary lookup.
-
-    Uses bulk vectorized approach: resolve unique ancestors first (~50–70),
-    then broadcast to all steps via searchsorted.
-
-    Parameters
-    ----------
-    file : h5py.File
-        Open HDF5 file.
-    event_idx : int
-        Event index.
-    root_track_ids : np.ndarray, optional
-        Pre-extracted root_track_id array from pstep. If provided,
-        avoids re-reading pstep from HDF5.
-    particle_track_ids : np.ndarray, optional
-        Pre-extracted particle track_id array. If provided along with
-        particle_parent_ids, avoids re-reading particle/geant4 for orphans.
-    particle_parent_ids : np.ndarray, optional
-        Pre-extracted particle parent_track_id array.
-
-    Returns
-    -------
-    interaction_ids : np.ndarray, shape (n_steps,), int16
-        Interaction ID per step. -1 for unresolvable (sentinel ancestors).
-    """
-    primaries = file['primary/geant4'][event_idx]
-
-    prim_tids = primaries['track_id'].astype(np.int32)
-    prim_iids = primaries['interaction_id'].astype(np.int32)
-
-    if root_track_ids is not None:
-        s_anc = np.asarray(root_track_ids, dtype=np.int32)
-    else:
-        steps = file['pstep/lar_vol'][event_idx]
-        if 'root_track_id' in steps.dtype.names:
-            s_anc = steps['root_track_id'].astype(np.int32)
-        elif 'ancestor_track_id' in steps.dtype.names:
-            s_anc = steps['ancestor_track_id'].astype(np.int32)
-        else:
-            s_anc = steps['track_id'].astype(np.int32)
-
-    # Phase 1: resolve unique ancestors via primary lookup
-    unique_anc = np.unique(s_anc)
-
-    sort_idx = np.argsort(prim_tids)
-    sorted_prim_tids = prim_tids[sort_idx]
-    sorted_prim_iids = prim_iids[sort_idx]
-
-    pos = np.searchsorted(sorted_prim_tids, unique_anc)
-    pos = np.clip(pos, 0, max(len(sorted_prim_tids) - 1, 0))
-    direct_match = (len(sorted_prim_tids) > 0) & (sorted_prim_tids[pos] == unique_anc)
-
-    anc_iid = np.where(direct_match, sorted_prim_iids[pos], -1)
-
-    # Phase 2: resolve orphans (pi0 decay photons) via parent chain
-    orphan_mask = anc_iid == -1
-    if np.any(orphan_mask):
-        if particle_track_ids is not None and particle_parent_ids is not None:
-            p_tids = np.asarray(particle_track_ids, dtype=np.int32)
-            p_parents = np.asarray(particle_parent_ids, dtype=np.int32)
-        else:
-            particles = file['particle/geant4'][event_idx]
-            p_tids = particles['track_id'].astype(np.int32)
-            p_parents = particles['parent_track_id'].astype(np.int32)
-        p_sort = np.argsort(p_tids)
-        sorted_p_tids = p_tids[p_sort]
-        sorted_p_parents = p_parents[p_sort]
-
-        orphan_ancs = unique_anc[orphan_mask]
-        orphan_indices = np.where(orphan_mask)[0]
-        for i, oid in zip(orphan_indices, orphan_ancs):
-            current = int(oid)
-            for _ in range(10):
-                pidx = np.searchsorted(sorted_prim_tids, current)
-                if pidx < len(sorted_prim_tids) and sorted_prim_tids[pidx] == current:
-                    anc_iid[i] = int(sorted_prim_iids[pidx])
-                    break
-                ppidx = np.searchsorted(sorted_p_tids, current)
-                if ppidx >= len(sorted_p_tids) or sorted_p_tids[ppidx] != current:
-                    break
-                parent = int(sorted_p_parents[p_sort[ppidx]])
-                if parent == -1 or parent == current:
-                    break
-                current = parent
-
-    # Phase 3: broadcast unique ancestor results to all steps
-    sort_ua = np.argsort(unique_anc)
-    sorted_ua = unique_anc[sort_ua]
-    sorted_ua_iid = anc_iid[sort_ua]
-
-    step_pos = np.searchsorted(sorted_ua, s_anc)
-    return sorted_ua_iid[step_pos].astype(np.int16)
+STEP_COLUMNS = ('t', 'de', 'dx', 'theta', 'phi', 'p', 'track_id')
 
 
-class ParticleStepExtractor:
-    """
-    Simplified extractor for particle steps from HDF5 files.
-    
-    This class extracts particle step data from an HDF5 file and converts it to JAX arrays.
-    It handles the standard structure of particle physics HDF5 files with steps, particles,
-    and associations between them.
-    
-    Attributes
-    ----------
-    file_path : str
-        Path to the HDF5 file.
-    file : h5py.File or None
-        The opened HDF5 file or None if not opened.
-    verbose : bool
-        Whether to print verbose information.
-    pstep_path : str or None
-        The actual path to the particle step dataset.
-    particle_path : str or None
-        The actual path to the particle dataset.
-    association_path : str or None
-        The actual path to the association dataset.
+class StepFile:
+    """An open edep-sim step file.
+
+    >>> with StepFile(path) as sf:
+    ...     deposits = sf.load(0, simulator.config)
     """
 
-    def __init__(self, file_path: str, verbose: bool = False):
-        """
-        Initialize the extractor with the path to an HDF5 file.
-        
-        Parameters
-        ----------
-        file_path : str
-            Path to the HDF5 file.
-        verbose : bool, optional
-            Whether to print verbose information, by default False.
-        """
-        self.file_path = file_path
-        self.file = None
-        self.verbose = verbose
+    def __init__(self, path):
+        self.file = h5py.File(path, 'r')
+        schema = self.file.get('schema')
+        if schema is None or schema.attrs.get('role') not in ('step', b'step'):
+            self.file.close()
+            raise ValueError(f'{path} is not an edep-sim step file')
 
-        # Common paths in particle physics HDF5 files
-        self.pstep_paths = ['pstep/lar_vol']
-        self.particle_paths = ['particle/geant4']
-        self.association_paths = [
-            'ass/particle_pstep_lar_vol'
-        ]
+    @property
+    def n_events(self):
+        return self.file['event/geant4'].shape[0]
 
-        # The actual paths found in this file
-        self.pstep_path = None
-        self.particle_path = None
-        self.association_path = None
+    def read(self, index):
+        """Columns of event *index*; ``positions_mm`` (N, 3) float32."""
+        g = self.file[f'entry_{int(index):06d}']
+        out = {k: g[k][()] for k in STEP_COLUMNS}
+        out['positions_mm'] = g['positions'][()].astype(np.float32)
+        return out
 
-        # Open the file and find paths
-        self.open_file()
-        self._find_dataset_paths()
-
-        if verbose:
-            print(f"Loaded file: {file_path}")
-            print(f"Step path: {self.pstep_path}")
-            print(f"Particle path: {self.particle_path}")
-            print(f"Association path: {self.association_path}")
-
-    def _find_dataset_paths(self):
-        """
-        Find the actual dataset paths in the file.
-        
-        Checks for the existence of common paths and sets the actual paths
-        found in the file.
-        """
-        # Find step path
-        for path in self.pstep_paths:
-            if path in self.file:
-                self.pstep_path = path
-                break
-
-        # Find particle path
-        for path in self.particle_paths:
-            if path in self.file:
-                self.particle_path = path
-                break
-
-        # Find association path
-        for path in self.association_paths:
-            if path in self.file:
-                self.association_path = path
-                break
-
-    def open_file(self):
-        """
-        Open the HDF5 file.
-        
-        Opens the file in read mode and stores the file object.
-        """
-        self.file = h5py.File(self.file_path, 'r')
+    def load(self, index, sim_config, group_size=5, gap_threshold_mm=5.0):
+        """DepositData of event *index* (steps outside every volume are dropped)."""
+        s = self.read(index)
+        return build_deposit_data(
+            s['positions_mm'], s['de'], s['dx'], sim_config,
+            theta=s['theta'], phi=s['phi'], track_ids=s['track_id'],
+            t0_us=s['t'] / np.float32(1000.0),      # Geant4 ns -> us
+            group_size=group_size, gap_threshold_mm=gap_threshold_mm)
 
     def close(self):
-        """
-        Close the HDF5 file.
-        
-        Closes the file if it is open and sets the file object to None.
-        """
-        if self.file is not None:
-            self.file.close()
-            self.file = None
+        self.file.close()
 
     def __enter__(self):
-        """
-        Context manager entry method.
-        
-        Returns
-        -------
-        ParticleStepExtractor
-            The extractor object.
-        """
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        """
-        Context manager exit method.
-        
-        Closes the file when exiting the context.
-        
-        Parameters
-        ----------
-        exc_type : type
-            Exception type if an exception was raised.
-        exc_val : Exception
-            Exception value if an exception was raised.
-        exc_tb : traceback
-            Exception traceback if an exception was raised.
-        """
+    def __exit__(self, *exc):
         self.close()
 
-    def _get_numeric_fields(self, dataset, event_idx=0):
-        """
-        Extract numeric fields from a dataset for a specific event.
-        Skips string fields that JAX doesn't support.
-        
-        Parameters
-        ----------
-        dataset : str
-            Path to the dataset in the HDF5 file.
-        event_idx : int, optional
-            Index of the event to extract, by default 0.
-            
-        Returns
-        -------
-        dict
-            Dictionary mapping field names to numpy arrays.
-        """
-        if dataset not in self.file:
-            if self.verbose:
-                print(f"Dataset {dataset} not found")
-            return {}
 
-        try:
-            data = self.file[dataset][event_idx]
-        except Exception as e:
-            if self.verbose:
-                print(f"Error accessing {dataset}[{event_idx}]: {e}")
-            return {}
-
-        result = {}
-
-        # Check if data has fields (structured array)
-        if hasattr(data, 'dtype') and data.dtype.names:
-            for field in data.dtype.names:
-                try:
-                    field_data = data[field]
-
-                    # Skip string fields - JAX doesn't support these
-                    if isinstance(field_data, (bytes, np.bytes_)) or (
-                            isinstance(field_data, np.ndarray) and field_data.dtype.kind in ('S', 'U', 'O')):
-                        if self.verbose:
-                            print(f"Skipping string field: {field}")
-                        continue
-
-                    result[field] = np.asarray(field_data)
-                except Exception as e:
-                    if self.verbose:
-                        print(f"Error extracting field {field}: {e}")
-
-        # New edep-sim renamed the per-step ancestry field
-        # 'root_track_id' -> 'ancestor_track_id'. Alias it back so every
-        # downstream step_data.get('root_track_id') consumer (loader,
-        # run_batch, make_labl) works on both old and new data.
-        if 'root_track_id' not in result and 'ancestor_track_id' in result:
-            result['root_track_id'] = result['ancestor_track_id']
-
-        return result
-
-    def get_step_to_particle_mapping(self, event_idx=0):
-        """
-        Create a mapping from each step to its parent particle.
-        
-        Parameters
-        ----------
-        event_idx : int, optional
-            Index of the event to extract, by default 0.
-            
-        Returns
-        -------
-        np.ndarray or None
-            Array where index[i] gives the particle index for step i,
-            or None if the mapping could not be created.
-        """
-        if not self.association_path or self.association_path not in self.file:
-            if self.verbose:
-                print(f"Association dataset {self.association_path} not found")
-            return None
-
-        try:
-            mapping_data = self.file[self.association_path][event_idx]
-
-            # Check how the mapping is stored
-            if hasattr(mapping_data, 'dtype') and mapping_data.dtype.names and 'start' in mapping_data.dtype.names:
-                # Format with start/end indices
-                starts = mapping_data['start']
-                ends = mapping_data['end']
-
-                # Create a mapping from step index to particle index
-                num_steps = np.max(ends) if len(ends) > 0 else 0
-                step_to_particle = np.zeros(num_steps, dtype=np.int32)
-
-                for i in range(len(starts)):
-                    start_idx = starts[i]
-                    end_idx = ends[i]
-                    step_to_particle[start_idx:end_idx] = i
-
-                return step_to_particle
-            else:
-                # Other format - this would need to be adapted based on the specific file structure
-                if self.verbose:
-                    print("Unsupported association format")
-                return None
-
-        except Exception as e:
-            if self.verbose:
-                print(f"Error getting step-to-particle mapping: {e}")
-            return None
-
-    def extract_step_arrays(self, event_idx=0):
-        """
-        Extract step data as JAX arrays.
-        For each property, returns an array of shape (N, ...) where N is the number of steps.
-        
-        Parameters
-        ----------
-        event_idx : int, optional
-            Index of the event to extract, by default 0.
-            
-        Returns
-        -------
-        dict
-            Dictionary mapping property names to JAX arrays.
-        """
-        # Get step data
-        step_data = self._get_numeric_fields(self.pstep_path, event_idx)
-        if not step_data:
-            if self.verbose:
-                print("No step data found")
-            return {}
-
-        # Get particle data (cache for reuse by compute_interaction_ids)
-        particle_data = self._get_numeric_fields(self.particle_path, event_idx)
-        self._last_particle_data = particle_data
-        if not particle_data:
-            if self.verbose:
-                print("No particle data found")
-            return step_data  # Return just step data if no particle data
-
-        # Get mapping from steps to particles
-        step_to_particle = self.get_step_to_particle_mapping(event_idx)
-        if step_to_particle is None:
-            if self.verbose:
-                print("No step-to-particle mapping found")
-            return step_data  # Return just step data if no mapping
-
-        # Initialize result with step properties
-        result = dict(step_data)
-
-        # For each particle property, add it to each step
-        for key, value in particle_data.items():
-            # Skip if already exists in step data
-            if key in result:
-                continue
-
-            try:
-                # Get the property for each step's particle
-                result[f"particle_{key}"] = value[step_to_particle]
-            except Exception as e:
-                if self.verbose:
-                    print(f"Error mapping particle property {key} to steps: {e}")
-
-        # Add some convenience properties
-        if 'x' in result and 'y' in result and 'z' in result:
-            result['position'] = np.stack([result['x'], result['y'], result['z']], axis=1)
-
-        return result
-
-
-def load_particle_step_data(file_path, event_idx=0, verbose=False):
-    """
-    Load raw particle step data from an HDF5 file as flat numpy arrays.
-
-    This is the low-level reader; ``load_event`` / ``build_deposit_data`` turn
-    the result into volume-split, padded ``DepositData``.
-
-    Parameters
-    ----------
-    file_path : str
-        Path to the HDF5 file.
-    event_idx : int, optional
-        Index of the event to extract, by default 0.
-    verbose : bool, optional
-        Whether to print verbose information, by default False.
-
-    Returns
-    -------
-    dict
-        Flat per-step numpy arrays (length N) with keys: ``positions_mm`` (N,3),
-        ``de``, ``dx``, ``theta``, ``phi``, ``track_ids``, ``t0_us``,
-        ``interaction_ids``, ``root_track_ids``, ``pdg``. No grouping, padding,
-        or volume splitting is applied here.
-    """
-    with ParticleStepExtractor(file_path, verbose=verbose) as extractor:
-        step_data = extractor.extract_step_arrays(event_idx)
-        # Compute interaction_ids while file is still open, reusing already-read data
-        pdata = getattr(extractor, '_last_particle_data', None) or {}
-        interaction_ids = compute_interaction_ids(
-            extractor.file, event_idx,
-            root_track_ids=step_data.get('root_track_id'),
-            particle_track_ids=pdata.get('track_id'),
-            particle_parent_ids=pdata.get('parent_track_id'))
-
-    # Get positions and determine array size (numpy — no XLA compilation)
-    positions_mm = np.asarray(
-        step_data.get('position', np.empty((0, 3))), dtype=np.float32
-    )
-    n = positions_mm.shape[0]
-
-    track_ids = np.asarray(step_data.get('track_id', np.ones((n,))), dtype=np.int32)
-
-    # GEANT4 stores time in nanoseconds; convert to microseconds
-    t_ns = np.asarray(step_data.get('t', np.zeros((n,))), dtype=np.float32)
-    t0_us = t_ns / 1000.0
-
-    return {
-        'positions_mm': positions_mm,
-        'de': np.asarray(step_data.get('de', np.zeros((n,))), dtype=np.float32),
-        'dx': np.asarray(step_data.get('dx', np.zeros((n,))), dtype=np.float32),
-        'theta': np.asarray(step_data.get('theta', np.zeros((n,))), dtype=np.float32),
-        'phi': np.asarray(step_data.get('phi', np.zeros((n,))), dtype=np.float32),
-        'track_ids': track_ids,
-        't0_us': t0_us,
-        'interaction_ids': interaction_ids,
-        'root_track_ids': np.asarray(step_data.get('root_track_id', np.zeros((n,))), dtype=np.int32),
-        'pdg': np.asarray(step_data.get('pdg', np.zeros((n,))), dtype=np.int32),
-    }
-
-
-def load_event(file_path, sim_config, event_idx=0, verbose=False,
+def load_event(file_path, sim_config, event_idx=0,
                group_size=5, gap_threshold_mm=5.0):
-    """Load an event from HDF5 and build simulation-ready DepositData.
-
-    Convenience function combining load_particle_step_data + build_deposit_data.
-
-    Parameters
-    ----------
-    file_path : str
-        Path to HDF5 file.
-    sim_config : SimConfig
-        Simulation config with volume definitions and total_pad.
-    event_idx : int
-        Event index in HDF5 file. Default 0.
-    verbose : bool
-        Print loading info. Default False.
-    group_size : int
-        Consecutive deposits per group. Default 5.
-    gap_threshold_mm : float
-        Spatial gap threshold for group splitting. Default 5.0.
-
-    Returns
-    -------
-    DepositData
-        Multi-volume, padded, grouped, ready for process_event.
-    """
-    raw = load_particle_step_data(file_path, event_idx=event_idx, verbose=verbose)
-    return build_deposit_data(
-        raw['positions_mm'], raw['de'], raw['dx'], sim_config,
-        theta=raw['theta'], phi=raw['phi'], track_ids=raw['track_ids'],
-        t0_us=raw['t0_us'],
-        interaction_ids=raw['interaction_ids'],
-        root_track_ids=raw['root_track_ids'],
-        pdg=raw['pdg'],
-        group_size=group_size, gap_threshold_mm=gap_threshold_mm)
+    """DepositData of one event of a step file (multi-volume, padded, grouped)."""
+    with StepFile(file_path) as sf:
+        return sf.load(event_idx, sim_config, group_size, gap_threshold_mm)
 
 
 # =============================================================================

@@ -9,7 +9,7 @@ physics module in isolation.
 
 !!! note "Where each type is created"
     - `DepositData` / `VolumeDeposits` — host, in `loader.build_deposit_data`
-      (via `load_event`).
+      (via `load_event` / `StepFile.load` on an edep-sim step file).
     - `VolumeIntermediates` — traced, in `physics.compute_volume_physics`.
     - `PlaneIntermediates` / `PixelIntermediates` — traced, in
       `physics.compute_plane_physics` / `physics.compute_pixel_physics`.

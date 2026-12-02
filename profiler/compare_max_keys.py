@@ -24,14 +24,13 @@ import multiprocessing as mp
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import h5py
 import numpy as np
 import jax
 
 from tools.geometry import generate_detector
 from tools.config import create_sim_config, create_track_hits_config
 from tools.simulation import DetectorSimulator
-from tools.loader import load_event
+from tools.loader import StepFile, load_event
 
 from profiler.estimate_max_keys import (
     build_wire_element_table, build_pixel_element_table,
@@ -87,9 +86,8 @@ def _rank_file(args):
     fpath, max_events = args
     rank_by = _rank_state['rank_by']
     recs = []
-    with h5py.File(fpath, 'r') as f:
-        ds = f['pstep/lar_vol']
-        n = ds.shape[0] if max_events is None else min(ds.shape[0], max_events)
+    with StepFile(fpath) as sf:
+        n = sf.n_events if max_events is None else min(sf.n_events, max_events)
         if rank_by == 'estimate':
             sc = _rank_state['sim_config']
             et = _rank_state['element_tables']
@@ -97,15 +95,12 @@ def _rank_file(args):
             gap = _rank_state['gap']
             for i in range(n):
                 keys, _ = estimate_keys_for_event(
-                    ds[i], sc, et, group_size=gs, gap_threshold_mm=gap)
+                    sf.read(i), sc, et, group_size=gs, gap_threshold_mm=gap)
                 recs.append((max(keys.values()) if keys else 0, fpath, i))
         else:
             vr = _rank_state['volume_ranges']
             for i in range(n):
-                row = ds[i]
-                pos = np.column_stack([row['x'].astype(np.float32),
-                                       row['y'].astype(np.float32),
-                                       row['z'].astype(np.float32)])
+                pos = sf.read(i)['positions_mm']
                 recs.append((max(count_deposits_per_volume(pos, vr)), fpath, i))
     return recs
 
@@ -224,14 +219,14 @@ def run_rank_validate(args):
             kind = 'MAXG' if 'maxg overflow' in str(e) else 'MAX_KEYS >= probe'
             over = f' *** {kind} OVERFLOW ({str(e)[:90].strip()}) ***'
             n_overflow += 1
-        with h5py.File(fp, 'r') as _f:
-            pstep = _f['pstep/lar_vol'][idx]
+        with StepFile(fp) as _sf:
+            step = _sf.read(idx)
         est_keys, _ = estimate_keys_for_event(
-            pstep, sim_config_est, element_tables,
+            step, sim_config_est, element_tables,
             group_size=args.group_size, gap_threshold_mm=args.gap_threshold)
         est_max = max(est_keys.values()) if est_keys else 0
         estc_keys, _ = estimate_keys_for_event(
-            pstep, sim_config_est, element_tables,
+            step, sim_config_est, element_tables,
             group_size=args.group_size, gap_threshold_mm=args.gap_threshold,
             value_tables=value_tables, charge_model=charge_model,
             inter_thresh=args.inter_thresh)
@@ -276,14 +271,13 @@ def run_sequential(args):
     key = jax.random.PRNGKey(42)
 
     rows = []
-    with h5py.File(args.data, 'r') as h:
-        ds = h['pstep/lar_vol']
+    with StepFile(args.data) as sf:
         for i in range(args.events):
             evt = args.event + i
             key, sub = jax.random.split(key)
             n_deps, actual = _actual_for_event(sim, args.data, evt, sub)
             est_keys, _ = estimate_keys_for_event(
-                ds[evt], sim_config_est, element_tables,
+                sf.read(evt), sim_config_est, element_tables,
                 group_size=args.group_size, gap_threshold_mm=args.gap_threshold)
             a = max(actual.values()) if actual else 0
             e = max(est_keys.values()) if est_keys else 0

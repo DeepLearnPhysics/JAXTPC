@@ -13,7 +13,7 @@ Accepts multiple --data files or a directory. Step 1 scans everything;
 steps 3-4 use a single event for benchmarking.
 
 Usage:
-    python3 -m profiler.setup_production --data events.h5 --config config.yaml
+    python3 -m profiler.setup_production --data step.h5 --config config.yaml
     python3 -m profiler.setup_production --data run1.h5 run2.h5 --config config.yaml
     python3 -m profiler.setup_production --data /path/to/h5_dir/ --config config.yaml
 """
@@ -52,10 +52,9 @@ def _resolve_data_paths(data_arg):
 def _pick_bench_event(bench_file):
     """A moderate-density (~p40) event so the small maxg test points fit it
     without clipping (clipping would distort the time(maxg) slope)."""
-    import h5py
-    with h5py.File(bench_file, 'r') as f:
-        lv = f['pstep/lar_vol']
-        lens = np.array([lv[i].shape[0] for i in range(lv.shape[0])])
+    from tools.loader import StepFile
+    with StepFile(bench_file) as sf:
+        lens = np.array([len(sf.read(i)['de']) for i in range(sf.n_events)])
     return int(np.argsort(lens)[int(0.4 * len(lens))])
 
 
@@ -244,7 +243,10 @@ def main():
     parser.add_argument('--default-chunk', type=int, default=5_000,
                         help='Default chunk size when skipping optimization (default: 5000)')
     parser.add_argument('--run-thresholds', action='store_true',
-                        help='Run threshold analysis to calibrate corr_threshold and threshold_adc')
+                        help='Run threshold analysis to calibrate hits_threshold and threshold_adc')
+    parser.add_argument('--threshold-adc', type=float, default=2.0,
+                        help='Sensor threshold the pixel hits are gated at in the '
+                             'hits_threshold sweep (default 2.0, as run_batch)')
     parser.add_argument('--threshold-events', type=int, default=3,
                         help='Events to use for threshold analysis (default: 3)')
     parser.add_argument('--workers', type=int, default=1,
@@ -412,11 +414,11 @@ def main():
 
         from profiler.find_optimal_chunks import auto_search
         from profiler.plots import plot_chunk_timing
-        import h5py
+        from tools.loader import StepFile
 
         bench_file = h5_files[0]
-        with h5py.File(bench_file, 'r') as f:
-            n_bench_events = f['pstep/lar_vol'].shape[0]
+        with StepFile(bench_file) as sf:
+            n_bench_events = sf.n_events
         bench_event = np.random.RandomState(42).randint(0, n_bench_events)
         print(f'  Benchmark: {os.path.basename(bench_file)} event {bench_event}')
 
@@ -640,7 +642,7 @@ def main():
             sync_result(response_signals)
 
             corr_results = analyze_corr_threshold(
-                track_hits_raw, thresh_sim.config, corr_thresholds)
+                track_hits_raw, thresh_sim.config, corr_thresholds, args.threshold_adc)
             if all_corr is None:
                 all_corr = [{k: 0.0 for k in r} for r in corr_results]
                 for j, r in enumerate(corr_results):
@@ -692,7 +694,7 @@ def main():
                 chosen_adc = r['threshold']
                 break
 
-        print(f'\n  Chosen corr_threshold: {chosen_corr:.3g} (keeps >= 99% charge)')
+        print(f'\n  Chosen hits_threshold: {chosen_corr:.3g} (keeps >= 99% charge)')
         print(f'  Chosen threshold_adc:  {chosen_adc:.3g} (keeps >= 99% signal)')
 
         # Plots

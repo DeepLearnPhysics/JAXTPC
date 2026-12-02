@@ -8,9 +8,9 @@ Sweeps response_chunk first (track_hits off), then hits_chunk (track_hits on,
 using the best response_chunk from pass 1).
 
 Usage:
-    python3 -m profiler.find_optimal_chunks --data events.h5 --config config.yaml
-    python3 -m profiler.find_optimal_chunks --data events.h5 --config config.yaml --total-pad 500000
-    python3 -m profiler.find_optimal_chunks --data events.h5 --config config.yaml --lo 5000 --hi 100000
+    python3 -m profiler.find_optimal_chunks --data step.h5 --config config.yaml
+    python3 -m profiler.find_optimal_chunks --data step.h5 --config config.yaml --total-pad 500000
+    python3 -m profiler.find_optimal_chunks --data step.h5 --config config.yaml --lo 5000 --hi 100000
 """
 
 import argparse

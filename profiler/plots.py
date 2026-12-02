@@ -152,7 +152,7 @@ def plot_chunk_timing(candidates, times_ms, param_name, best_value=None, tag='')
 
 
 def plot_corr_threshold(thresholds, charge_kept_frac, tag=''):
-    """Charge kept fraction vs corr_threshold.
+    """Charge kept fraction vs hits_threshold.
 
     Parameters
     ----------
@@ -162,7 +162,7 @@ def plot_corr_threshold(thresholds, charge_kept_frac, tag=''):
     fig, ax = plt.subplots(figsize=(8, 4))
     ax.plot(thresholds, np.array(charge_kept_frac) * 100, 'o-',
             color='steelblue', markersize=5, linewidth=1.2)
-    ax.set_xlabel('corr_threshold')
+    ax.set_xlabel('hits_threshold')
     ax.set_ylabel('|Charge| kept (%)')
     ax.set_title('Track Hits Retention vs Threshold')
     ax.set_ylim(bottom=0)

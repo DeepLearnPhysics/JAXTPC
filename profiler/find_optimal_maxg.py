@@ -36,15 +36,10 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np
-import h5py
 from tools.geometry import generate_detector
 from tools.config import create_sim_config
-from tools.loader import compute_group_ids
+from tools.loader import StepFile, compute_group_ids
 from profiler.estimate_max_keys import estimate_keys_for_event
-
-# Events per vlen read. Batching amortizes h5py per-element overhead (~1.3x);
-# memory stays bounded since we drop each event after reducing it.
-_READ_BATCH = 20
 
 
 def _resolve(data):
@@ -88,74 +83,72 @@ def _scan(arg):
     do_keys = etables is not None or vtables is not None
     need_groups = exact or do_dims
     ng_list, ext_list, dep_list, keys_list = [], [], [], []
-    with h5py.File(fpath, 'r') as f:
-        ds = f['pstep/lar_vol']
-        nev = ds.shape[0] if epf is None else min(epf, ds.shape[0])
-        for b0 in range(0, nev, _READ_BATCH):
-            for row in ds[b0:min(b0 + _READ_BATCH, nev)]:   # batched vlen read
-                pc = np.column_stack([row['x'], row['y'], row['z']]).astype(np.float32) / 10.0
-                tid = row['track_id'].astype(np.int32); de = row['de'].astype(np.float32)
-                t0 = (row['t'].astype(np.float32) / 1000.0) if 't' in row.dtype.names \
-                    else np.zeros(len(de), np.float32)
-                for vi, vg in enumerate(sc.volumes):
-                    (x0, x1), (y0, y1), (z0, z1) = vg.ranges_cm
-                    m = ((pc[:, 0] >= x0) & (pc[:, 0] < x1) & (pc[:, 1] >= y0) &
-                         (pc[:, 1] < y1) & (pc[:, 2] >= z0) & (pc[:, 2] < z1) & (de > 0))
-                    nact = int(m.sum())
-                    dep_list.append(nact)
-                    if nact == 0:
-                        ng_list.append(0)
-                        continue
-                    ntr = int(np.unique(tid[m]).size)
-                    g = ng = None
-                    if need_groups:
-                        g, _, ng = compute_group_ids(
-                            np.column_stack([row['x'], row['y'], row['z']]).astype(np.float32)[m],
-                            tid[m], np.ones(nact, bool), group_size=gs, gap_threshold_mm=gap)
-                    ng_list.append(ng if (exact or need_groups) else (nact / gs + ntr))
+    with StepFile(fpath) as sf:
+        nev = sf.n_events if epf is None else min(epf, sf.n_events)
+        for ev in range(nev):
+            row = sf.read(ev)
+            pc = row['positions_mm'] / 10.0
+            tid = row['track_id'].astype(np.int32); de = row['de'].astype(np.float32)
+            t0 = row['t'].astype(np.float32) / 1000.0
+            for vi, vg in enumerate(sc.volumes):
+                (x0, x1), (y0, y1), (z0, z1) = vg.ranges_cm
+                m = ((pc[:, 0] >= x0) & (pc[:, 0] < x1) & (pc[:, 1] >= y0) &
+                     (pc[:, 1] < y1) & (pc[:, 2] >= z0) & (pc[:, 2] < z1) & (de > 0))
+                nact = int(m.sum())
+                dep_list.append(nact)
+                if nact == 0:
+                    ng_list.append(0)
+                    continue
+                ntr = int(np.unique(tid[m]).size)
+                g = ng = None
+                if need_groups:
+                    g, _, ng = compute_group_ids(
+                        row['positions_mm'][m],
+                        tid[m], np.ones(nact, bool), group_size=gs, gap_threshold_mm=gap)
+                ng_list.append(ng if (exact or need_groups) else (nact / gs + ntr))
 
-                    if not do_dims:
-                        continue
-                    g = g.astype(np.int64)
-                    drift = np.abs(pc[m][:, 0] - vg.x_anode_cm)
-                    vel = max(vg.diffusion.velocity_cm_us, 1e-9)
-                    tick = np.floor(((drift / vel)
-                                     + t0[m] + sc.pre_window_us) / sc.time_step_us).astype(np.int64)
-                    order = np.argsort(g, kind='stable')
-                    gs_, tk_ = g[order], tick[order]
-                    _, starts = np.unique(gs_, return_index=True)
-                    te = _grp_extents(tk_, starts).max()
-                    if readout == 'pixel':
-                        oy, oz = vg.pixel_origins_cm
-                        # pixel_origins_cm is volume-LOCAL; localize positions
-                        # (subtract yz_center) to match the sim and the wire
-                        # branch. (Only per-group EXTENTS are used here, which are
-                        # offset-invariant, so this is for consistency — but keep
-                        # it correct.)
-                        cy, cz = vg.yz_center_cm
-                        py = np.floor((pc[m][:, 1] - cy - oy) / vg.pixel_pitch_cm).astype(np.int64)[order]
-                        pz = np.floor((pc[m][:, 2] - cz - oz) / vg.pixel_pitch_cm).astype(np.int64)[order]
-                        ext_list.append([_grp_extents(py, starts).max(),
-                                         _grp_extents(pz, starts).max(), te])
-                    else:
-                        vyz = pc[m][:, 1:3] - np.array(vg.yz_center_cm, np.float32)
-                        ew = 0
-                        for p in range(vg.n_planes):
-                            rp = (vyz[:, 0] * np.sin(vg.angles_rad[p])
-                                  + vyz[:, 1] * np.cos(vg.angles_rad[p]))
-                            widx = (np.round(rp / vg.wire_spacings_cm[p]).astype(np.int64)
-                                    + vg.index_offsets[p])[order]
-                            ew = max(ew, int(_grp_extents(widx, starts).max()))
-                        ext_list.append([ew, 0, te])
+                if not do_dims:
+                    continue
+                g = g.astype(np.int64)
+                drift = np.abs(pc[m][:, 0] - vg.x_anode_cm)
+                vel = max(vg.diffusion.velocity_cm_us, 1e-9)
+                tick = np.floor(((drift / vel)
+                                 + t0[m] + sc.pre_window_us) / sc.time_step_us).astype(np.int64)
+                order = np.argsort(g, kind='stable')
+                gs_, tk_ = g[order], tick[order]
+                _, starts = np.unique(gs_, return_index=True)
+                te = _grp_extents(tk_, starts).max()
+                if readout == 'pixel':
+                    oy, oz = vg.pixel_origins_cm
+                    # pixel_origins_cm is volume-LOCAL; localize positions
+                    # (subtract yz_center) to match the sim and the wire
+                    # branch. (Only per-group EXTENTS are used here, which are
+                    # offset-invariant, so this is for consistency — but keep
+                    # it correct.)
+                    cy, cz = vg.yz_center_cm
+                    py = np.floor((pc[m][:, 1] - cy - oy) / vg.pixel_pitch_cm).astype(np.int64)[order]
+                    pz = np.floor((pc[m][:, 2] - cz - oz) / vg.pixel_pitch_cm).astype(np.int64)[order]
+                    ext_list.append([_grp_extents(py, starts).max(),
+                                     _grp_extents(pz, starts).max(), te])
+                else:
+                    vyz = pc[m][:, 1:3] - np.array(vg.yz_center_cm, np.float32)
+                    ew = 0
+                    for p in range(vg.n_planes):
+                        rp = (vyz[:, 0] * np.sin(vg.angles_rad[p])
+                              + vyz[:, 1] * np.cos(vg.angles_rad[p]))
+                        widx = (np.round(rp / vg.wire_spacings_cm[p]).astype(np.int64)
+                                + vg.index_offsets[p])[order]
+                        ew = max(ew, int(_grp_extents(widx, starts).max()))
+                    ext_list.append([ew, 0, te])
 
-                # max_keys estimation: call the existing function per event
-                if do_keys:
-                    event_keys, _ = estimate_keys_for_event(
-                        row, sc, etables, group_size=gs, gap_threshold_mm=gap,
-                        value_tables=vtables, charge_model=cmodel,
-                        inter_thresh=_state.get('kthresh', 1.0))
-                    event_max = max(event_keys.values()) if event_keys else 0
-                    keys_list.append(event_max)
+            # max_keys estimation: call the existing function per event
+            if do_keys:
+                event_keys, _ = estimate_keys_for_event(
+                    row, sc, etables, group_size=gs, gap_threshold_mm=gap,
+                    value_tables=vtables, charge_model=cmodel,
+                    inter_thresh=_state.get('kthresh', 1.0))
+                event_max = max(event_keys.values()) if event_keys else 0
+                keys_list.append(event_max)
 
     return fpath, nev, ng_list, ext_list, dep_list, keys_list
 

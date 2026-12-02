@@ -354,6 +354,21 @@ def save_event_hits(f, event_key, hits_data, source_event_idx, unit, cfg,
             g.attrs['n_entries'] = len(enc['charge'])
 
 
+def group_runs(group_ids):
+    """Run lengths of 1-based group ids that are consecutive along the rows
+    (group k is run k-1); raises if they are not."""
+    g = np.asarray(group_ids)
+    if len(g) == 0:
+        return np.zeros(0, dtype=np.uint16)
+    d = np.diff(g)
+    if g[0] != 1 or not np.all((d == 0) | (d == 1)):
+        raise RuntimeError('group ids are not consecutive runs along the step rows')
+    runs = np.diff(np.r_[np.flatnonzero(np.r_[True, d != 0]), len(g)])
+    if runs.max() > np.iinfo(np.uint16).max:
+        raise RuntimeError('group longer than 65535 steps')
+    return runs.astype(np.uint16)
+
+
 def save_event_step_deposit(f, event_key, deposits, in_window, source_event_idx,
                             event_id, attrs):
     """What the simulation adds to the step file, per volume, rows in step-file
@@ -365,7 +380,6 @@ def save_event_step_deposit(f, event_key, deposits, in_window, source_event_idx,
     group_runs  group k (1-based, the ids in hits) is run k-1 of consecutive rows
     in_window   bit p set when the charge reaches plane p in the readout window
     """
-    from production.stepfile import group_runs
     evt = _write_entry(f, event_key, len(deposits.volumes), source_event_idx,
                        event_id, attrs)
     for v, vol in enumerate(deposits.volumes):

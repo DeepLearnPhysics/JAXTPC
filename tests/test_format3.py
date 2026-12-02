@@ -5,10 +5,10 @@ import h5py
 import numpy as np
 import pytest
 
-from production import stepfile
 from production.load import load_hits3, load_step3, load_step_deposit
-from production.save import encode_hits, save_event_hits, save_event_step_deposit, select_hits
-from tools.loader import build_deposit_data, compute_group_ids
+from production.save import (encode_hits, group_runs, save_event_hits,
+                             save_event_step_deposit, select_hits)
+from tools.loader import StepFile, build_deposit_data, compute_group_ids
 
 RANGES = (((-20., 0.), (-20., 20.), (-20., 20.)), ((0., 20.), (-20., 20.), (-20., 20.)))
 SIM_CFG = SimpleNamespace(n_volumes=2, total_pad=16, volumes=tuple(
@@ -25,6 +25,7 @@ def write_step(path, pos, track):
         for c, t in (('t', 'f4'), ('de', 'f4'), ('dx', 'f2'), ('theta', 'f2'), ('phi', 'f2'), ('p', 'f4')):
             g[c] = np.full(len(pos), 0.25, t)
         g['track_id'] = np.asarray(track, 'i4')
+        f['event/geant4'] = np.zeros(1)
 
 
 def test_step_roundtrip_and_volumes(tmp_path):
@@ -33,13 +34,20 @@ def test_step_roundtrip_and_volumes(tmp_path):
     pos = np.stack([x, x * 0 + 1., x * 0 + 2.], 1)
     p = str(tmp_path / 's.h5')
     write_step(p, pos, [0] * 5 + [3] * 2)
-    assert stepfile.is_step_file(p)
     s = load_step3(p, 0)
     assert s['positions_mm'].dtype == np.float32
+    with StepFile(p) as sf:
+        assert sf.n_events == 1
+        dep_sf = sf.load(0, SIM_CFG)
+    with h5py.File(str(tmp_path / 'other.h5'), 'w') as f:
+        f['x'] = 1
+    with pytest.raises(ValueError, match='not an edep-sim step file'):
+        StepFile(str(tmp_path / 'other.h5'))
     assert np.array_equal(s['positions_mm'], pos.astype(np.float32))
     dep = build_deposit_data(s['positions_mm'], s['de'], s['dx'], SIM_CFG,
                              track_ids=s['track_id'])
     assert [i.tolist() for i in dep.original_indices] == [[0, 1, 2, 4], [3, 5, 6]]
+    assert [i.tolist() for i in dep_sf.original_indices] == [[0, 1, 2, 4], [3, 5, 6]]
 
 
 @pytest.mark.parametrize('side', [-1, 1])
@@ -60,12 +68,12 @@ def test_groups_are_runs_per_volume():
     tid = np.sort(rng.integers(0, 30, 400)).astype(np.int32)
     pos = np.cumsum(rng.normal(0, 1.5, (400, 3)), 0)
     gid, g2t, n = compute_group_ids(pos, tid, np.ones(400, bool), 5, 3.0)
-    runs = stepfile.group_runs(gid)
+    runs = group_runs(gid)
     assert runs.sum() == 400 and len(runs) == n - 1 and runs.max() <= 5
     assert np.array_equal(np.repeat(np.arange(1, n), runs), gid)
     assert np.array_equal(g2t[1:], tid[np.r_[0, np.cumsum(runs)[:-1]]])
     with pytest.raises(RuntimeError):
-        stepfile.group_runs(np.array([1, 2, 1]))
+        group_runs(np.array([1, 2, 1]))
 
 
 @pytest.mark.parametrize('readout', ['wire', 'pixel'])

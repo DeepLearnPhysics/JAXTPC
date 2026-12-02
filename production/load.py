@@ -590,14 +590,14 @@ def deposit_charge_per_plane(corr, plane_label):
 
 
 # =============================================================================
-# Format 3 (step / step_deposit / hits / label; see production/stepfile.py)
+# Format 3 (step / step_deposit / hits; see docs/production/data-formats.md)
 # =============================================================================
 
 def load_step3(step_path, event_idx):
     """Steps of one event (positions_mm float32, t, de, dx, theta, phi, p, track_id)."""
-    from production import stepfile
-    with h5py.File(step_path, 'r') as f:
-        return stepfile.read_step(f, event_idx)
+    from tools.loader import StepFile
+    with StepFile(step_path) as sf:
+        return sf.read(event_idx)
 
 
 def load_step_deposit(path, entry):

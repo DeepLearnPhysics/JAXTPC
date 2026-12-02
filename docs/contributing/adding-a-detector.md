@@ -141,7 +141,7 @@ in a notebook, see `notebooks/detector/custom_detector.ipynb`.
 - **Capacity sizing.** The defaults (`total_pad`, `max_keys`, `maxg`, box dims)
   are sized for the reference detector. A larger or busier geometry can overflow
   them and raise a `RuntimeError` at runtime. Size capacities for your data with
-  the profiler (`python3 -m profiler.setup_production --data events.h5
+  the profiler (`python3 -m profiler.setup_production --data step.h5
   --config config/my_detector.yaml`) — see [Capacities](../concepts/capacities.md).
 - **`response_chunk_size` must divide `total_pad`.** A mismatch is rejected when
   building the config.

@@ -12,7 +12,6 @@ production/
 ├── run_batch.py      # batch driver: step files -> sensor, hits, step_deposit
 ├── save.py           # HDF5 writers (config, sensor, hits selection + encoding, step_deposit)
 ├── load.py           # HDF5 readers
-├── stepfile.py       # edep-sim step file input, group runs
 ├── entries.py        # entry naming + event identity attributes
 └── README.md         # This file
 ```

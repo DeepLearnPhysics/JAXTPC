@@ -45,6 +45,7 @@ import numpy as np
 from tools.simulation import DetectorSimulator
 from tools.config import create_track_hits_config
 from tools.geometry import generate_detector
+from tools.loader import StepFile
 from tools.output import to_sparse
 
 from production.save import (
@@ -53,7 +54,6 @@ from production.save import (
     save_event_step_deposit, write_config3,
 )
 from production.entries import entry_key
-from production.stepfile import StepFileExtractor, is_step_file
 
 sys.stdout.reconfigure(line_buffering=True)
 
@@ -264,9 +264,6 @@ def main():
     source_files = _resolve_source_files(args.data)
     if not source_files:
         raise SystemExit(f'ERROR: no input files found from: {args.data}')
-    not_step = [p for p in source_files if not is_step_file(p)]
-    if not_step:
-        raise SystemExit(f'ERROR: not edep-sim step files: {not_step}')
 
     roles = ('sensor', 'hits', 'step_deposit')
     paths = {r: os.path.join(args.outdir, r, f'{dataset_name}_{r}_{name}.h5') for r in roles}
@@ -364,7 +361,7 @@ def main():
     print("  Real-data warmup...", end='', flush=True)
     t0 = time.time()
     try:
-        with StepFileExtractor(source_files[0]) as ex:
+        with StepFile(source_files[0]) as ex:
             warmup_dep = ex.load(0, cfg, args.group_size, args.gap_threshold)
         warmup_r, _, warmup_dep = simulator.process_event(warmup_dep, key=jax.random.PRNGKey(0))
         _block(warmup_r)
@@ -482,7 +479,7 @@ def main():
 
     def _prepare_source(src_pos, source_path):
         """Event count and ids of one input file."""
-        with StepFileExtractor(source_path) as ex:
+        with StepFile(source_path) as ex:
             total_events = ex.n_events
         num_events = min(args.events, total_events) if args.events else total_events
         # A dprod input names every event itself: copy its ids, derive nothing.
@@ -517,7 +514,7 @@ def main():
         read_q = queue.Queue(maxsize=n_read + 2)
 
         def _reader(rank):
-            with StepFileExtractor(source_path) as ex:
+            with StepFile(source_path) as ex:
                 for r_idx in range(rank, n_in_file, n_read):
                     try:
                         t0 = time.time()

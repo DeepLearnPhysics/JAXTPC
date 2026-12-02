@@ -13,7 +13,7 @@ consumes.
     ```bash
     python3 -m profiler.setup_production --data <run_dir/> \
         --config <detector.yaml> -o <production.yaml>
-    python3 production/run_batch.py --data events.h5 \
+    python3 production/run_batch.py --data step.h5 --merge-output run0 \
         --config <detector.yaml> --production-config <production.yaml>
     ```
     `--data` accepts files, directories (globbed `*.h5`), or several of each.

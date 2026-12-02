@@ -7,8 +7,8 @@ and measures representation error vs n_seg.
 Forces dx=0.1mm for both truth and optimizer to eliminate dx mismatch.
 
 Run from project root:
-    python3 -m examples.segments.validate_pipeline --data mpvmpr_20.h5
-    python3 -m examples.segments.validate_pipeline --data mpvmpr_20.h5 --n-seg 10000
+    python3 -m examples.segments.validate_pipeline --data step.h5
+    python3 -m examples.segments.validate_pipeline --data step.h5 --n-seg 10000
 """
 
 import argparse, time
@@ -19,7 +19,7 @@ import numpy as np
 
 from tools.geometry import generate_detector
 from tools.simulation import DetectorSimulator
-from tools.loader import load_particle_step_data, build_deposit_data
+from tools.loader import StepFile, build_deposit_data
 from tools.losses import sobolev_loss_geomean_log1p, sobolev_loss_single, make_sobolev_weight
 
 PLANE_NAMES = ['east_U', 'east_V', 'east_Y', 'west_U', 'west_V', 'west_Y']
@@ -170,7 +170,8 @@ def validate(h5_path, config_path, event_idx=0, n_seg=10000, recomb_model='modif
     print("=" * 70)
 
     # --- Load ---
-    raw = load_particle_step_data(h5_path, event_idx, verbose=False)
+    with StepFile(h5_path) as sf:
+        raw = sf.read(event_idx)
     truth_pos = np.asarray(raw['positions_mm'])
     truth_de = np.asarray(raw['de'])
     n_truth = truth_pos.shape[0]
@@ -191,11 +192,8 @@ def validate(h5_path, config_path, event_idx=0, n_seg=10000, recomb_model='modif
         dx=np.full(n_truth, DX_MM, dtype=np.float32),
         sim_config=sim_truth.config,
         theta=raw['theta'], phi=raw['phi'],
-        track_ids=raw['track_ids'],
-        t0_us=raw['t0_us'],
-        interaction_ids=raw['interaction_ids'],
-        root_track_ids=raw['root_track_ids'],
-        pdg=raw['pdg'])
+        track_ids=raw['track_id'],
+        t0_us=raw['t'] / np.float32(1000.0))
 
     t0 = time.time()
     response_signals, _, _ = sim_truth.process_event(deposits)
@@ -351,7 +349,7 @@ def validate(h5_path, config_path, event_idx=0, n_seg=10000, recomb_model='modif
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Validate closure analysis pipeline')
-    parser.add_argument('--data', required=True, help='Path to HDF5 event file')
+    parser.add_argument('--data', required=True, help='Path to edep-sim step file')
     parser.add_argument('--config', default='config/cubic_wireplane_config.yaml',
                         help='Detector config YAML')
     parser.add_argument('--event', type=int, default=0)

@@ -23,7 +23,7 @@ the real `relocate_segments`; loss 0.89 → 0.0035 with 3 relocations).
 > notebook — it is research code (see `examples/mcs/FINDINGS_MCS.md`), kept in
 > `examples/mcs/` only.
 
-> The full closure scripts read a real edepsim HDF5 (`load_particle_step_data`).
+> The full closure scripts read a real edep-sim step file (`tools.loader.StepFile`).
 > The notebooks use a synthetic truth event so they run with no external data;
 > the `examples/` scripts remain the reference for full-scale runs.
 

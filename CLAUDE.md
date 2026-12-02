@@ -24,7 +24,7 @@ JAXTPC/
 │   ├── coherent_noise.py      # Tagged coherent (per-wire-group) noise model
 │   ├── track_hits.py          # Track hit labeling (group-based charge attribution)
 │   ├── efield_distortions.py  # Space charge effects (SCE maps, trilinear interpolation)
-│   ├── loader.py              # HDF5 I/O, volume splitting, group ID assignment, padding
+│   ├── loader.py              # Step file input (StepFile), volume splitting, group ID assignment, padding
 │   ├── output.py              # Output format conversion (dense ↔ sparse ↔ bucketed)
 │   ├── visualization.py       # Multi-plane plotting (dense + sparse, DeadbandNorm)
 │   ├── pixel_visualization.py # Pixel-readout signal visualization (sparse/dense projections)
@@ -37,7 +37,6 @@ JAXTPC/
 │   ├── run_batch.py           # CLI: edep-sim step files → sensor, hits, step_deposit HDF5
 │   ├── save.py                # HDF5 writers (config, sensor, hits selection + encoding, step_deposit)
 │   ├── load.py                # HDF5 readers + minimal viz config builder
-│   ├── stepfile.py            # edep-sim step file input, group runs
 │   └── entries.py             # entry naming + event identity attributes
 ├── profiler/                  # Production parameter auto-tuning
 │   ├── setup_production.py    # One-shot pad/maxg/max_keys/chunks/thresholds config
@@ -200,7 +199,7 @@ from tools.config import create_track_hits_config
 
 detector_config = generate_detector('config/cubic_wireplane_config.yaml')
 simulator = DetectorSimulator(detector_config, include_track_hits=True, include_digitize=True)
-deposits = load_event('data.h5', simulator.config, event_idx=0)
+deposits = load_event('step.h5', simulator.config, event_idx=0)   # edep-sim step file
 response_signals, track_hits_raw, deposits = simulator.process_event(deposits, key=jax.random.PRNGKey(42))
 ```
 
