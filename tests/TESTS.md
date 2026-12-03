@@ -153,6 +153,15 @@ Fitting hooks (`docs/differentiable/gauss-newton.md`) on small `test_sce.sce_cfg
 | Refusals | EMB, and a simulator without `differentiable=True, n_segments` → `ValueError` |
 | EMB on `forward_segments` | warns once per simulator (segments carry no direction) |
 
+### calib (SCE calibration, `docs/differentiable/sce-calibration.md`)
+
+| Module | Tests | What it checks |
+|------|---|----------------|
+| test_calib.py | 9 | `calib.drift.drift_velocity` against a float64 transcription of LArSoft's `DriftVelocity` (linear branch below xFit, 87 and 89 K), zero at E <= 0, gradient vs finite differences; `calib.banded_gn` loss and normal equations == the dense K-weighted residual with autodiff (3 kernel/path variants); `Stage2.newton_step`: the Newton step inside the trust region on badly scaled curvature, the trust region on the charge globals (a descent step at the bound), floored negative curvature |
+| test_stage2_mcs.py | 3 | the scattering factor reproduces `muon.mcs_cov`; (slow) the Laplace momentum posterior (`ev_newton`) vs the dense posterior of the same evidence; the one-trace evidence == the full system, and its derivatives |
+| test_stage2_marginal.py | 1 | (slow) the field gradient of the Laplace marginal's log det vs finite differences |
+| test_closure_smoke.py | 1 | (slow) closure end to end on CPU: a coarse truth, stage 1 on two muons, stage 2 with the seven globals, the bake |
+
 ### Pipeline fixtures
 
 `tests/conftest.py` provides `compact_detector` (cubic_wireplane with the full 216 cm drift but

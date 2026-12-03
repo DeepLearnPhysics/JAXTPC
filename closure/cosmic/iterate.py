@@ -1,0 +1,141 @@
+"""Outer stage-1 <-> stage-2 iteration on the globals.
+
+Stage 2 runs on the current stage-1 outputs; the stage-1 simulator globals it returns (lifetime, velocity, diffusions;
+relative to the stage-1 linearisation point) re-linearise stage 1 (run_stage1 --fit-scale = previous scale x (1 + phi)),
+stage 1 reruns (Slurm array) and stage 2 runs again, from c = 0, phi = 0 (--warm: from the previous field and charge
+globals; gain and recombination are stage 2's own, they need no stage-1 rerun). Stops when every global moved by less than --tol x its sd: a
+stage-1 global by |phi| itself (it is the move of the linearisation point), a charge global by its change from the
+previous stage 2.
+
+  python3 iterate.py --name it300 --start-data 'out/s1_*.npy' --start-scale lifetime_us=0.9,velocity_cm_us=1.005 \\
+      --ids-file ids300.txt --s1-args '--truth <truth.npz> <generator settings>' --s2-args '--truth <truth.npz>' \\
+      --s1-res '<sbatch resources>' --s2-res '<sbatch resources>' [--sif <container>] --out-dir out/it300 --log-dir logs
+
+Outputs: <out-dir>/s1it<k>_<task>.npy (stage 1 of outer iteration k), <out-dir>/s2it<k>.npz (stage 2), iterate.log, and
+state.json after each step (rerunning the same command resumes from it). The driver itself only submits and waits
+(sbatch --wait): run it as a small CPU job or in the background.
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import time
+
+import numpy as np
+
+S1_GLOB = ('lifetime_us', 'velocity_cm_us', 'diffusion_trans_cm2_us', 'diffusion_long_cm2_us')
+HERE = os.path.dirname(os.path.abspath(__file__))
+ap = argparse.ArgumentParser()
+ap.add_argument('--name', required=True)
+ap.add_argument('--start-data', required=True, help='glob of the iteration-0 stage-1 outputs')
+ap.add_argument('--start-scale', default='', help='the --fit-scale those were made with (k=v,...)')
+ap.add_argument('--ids-file', default='', help='muon ids (whitespace separated); default 0 .. --n-muons - 1')
+ap.add_argument('--n-muons', type=int, default=1000)
+ap.add_argument('--per-task', type=int, default=20)
+ap.add_argument('--s1-args', default='')
+ap.add_argument('--s2-args', default='')
+ap.add_argument('--warm', action='store_true', help='warm-start each stage 2 from the previous one (field + charge globals); default: '
+                'fresh (c = 0, phi = 0), which converges from the nominal start (a stage 2 on summaries far from their linearisation '
+                'point can return a field that is a poor start)')
+ap.add_argument('--s2-init', default='', help='iteration 0 stage 2: start from this stage-2 npz (field and charge globals), with or without --warm')
+ap.add_argument('--s1-res', required=True, help='sbatch options of a stage-1 array task (partition, account, GPU, memory, time)')
+ap.add_argument('--s2-res', required=True, help='sbatch options of the stage-2 job')
+ap.add_argument('--s1-max', type=int, default=0, help='at most this many stage-1 array tasks at once (0: no limit)')
+ap.add_argument('--max-outer', type=int, default=5)
+ap.add_argument('--tol', type=float, default=1 / 3)
+ap.add_argument('--out-dir', required=True)
+ap.add_argument('--log-dir', required=True)
+ap.add_argument('--sif', default=os.environ.get('SIF', ''), help='container image (default $SIF; none: python3 on the node)')
+ap.add_argument('--bind', default=os.environ.get('SIF_BIND', ''), help='singularity -B list (default $SIF_BIND)')
+ap.add_argument('--jaxcache', default=os.environ.get('JAX_COMPILATION_CACHE_DIR', ''), help='JAX compilation cache dir (default: none)')
+ap.add_argument('--dry', action='store_true', help='print the job scripts and submissions, run nothing')
+args = ap.parse_args()
+OUT = os.path.abspath(args.out_dir); LOGD = os.path.abspath(args.log_dir)
+os.makedirs(OUT, exist_ok=True); os.makedirs(LOGD, exist_ok=True)
+
+
+def log(*a):
+    msg = ' '.join(str(x) for x in a)
+    print(time.strftime('[%m-%d %H:%M:%S]'), msg, flush=True)
+    with open(f'{OUT}/iterate.log', 'a') as f: print(time.strftime('[%m-%d %H:%M:%S]'), msg, file=f)
+
+
+def kv(s): return {k: float(v) for k, v in (x.split('=') for x in s.split(',') if x)}
+
+
+ids = [int(v) for v in open(args.ids_file).read().split()] if args.ids_file else list(range(args.n_muons))
+IDSF = f'{OUT}/ids.txt'
+with open(IDSF, 'w') as f:
+    for r in range(0, len(ids), args.per_task): print(' '.join(map(str, ids[r:r + args.per_task])), file=f)
+NTASK = -(-len(ids) // args.per_task)
+PY = (f'cd {HERE}\n' + (f'export JAX_COMPILATION_CACHE_DIR={args.jaxcache}\n' if args.jaxcache else '')
+      + f'git -C {HERE} log --oneline -1\nPYTHONPATH= '
+      + ((f'singularity exec --nv ' + (f'-B {args.bind} ' if args.bind else '') + f'{args.sif} ') if args.sif else '') + 'python3')
+
+
+def run_job(body, res, name, array=None):
+    """Submit a job script and wait until it (every array task) has ended."""
+    fn = f'{LOGD}/{name}.sh'
+    with open(fn, 'w') as f: f.write('#!/bin/bash\nset -euo pipefail\nnvidia-smi -L || true\n' + body + '\n')
+    os.chmod(fn, 0o755)
+    cmd = ['sbatch', '--wait', '--parsable', '-J', name, '-o', f'{LOGD}/{name}-%A' + ('_%a' if array else '') + '.out'] + shlex.split(res)
+    if array: cmd += ['--array', array]
+    if args.dry: log('DRY', ' '.join(cmd + [fn]), '\n' + open(fn).read()); return
+    log(f'submitting {name}')
+    r = subprocess.run(cmd + [fn], capture_output=True, text=True)
+    log(f'{name} ended (sbatch rc {r.returncode}): {r.stdout.strip()} {r.stderr.strip()[-400:]}')
+
+
+def globals_of(fn):
+    z = np.load(fn)
+    return [str(n) for n in z['gnames']], z['phi'], np.sqrt(np.diag(z['cov_glob']))
+
+
+STF = f'{OUT}/state.json'
+st = json.load(open(STF)) if os.path.exists(STF) else dict(k=0, data=args.start_data, scale=kv(args.start_scale), hist=[],
+                                                           prev=args.s2_init or None, prev_is_init=bool(args.s2_init))
+while True:
+    k = st['k']; s2out = f'{OUT}/s2it{k}.npz'
+    if not os.path.exists(s2out):
+        warm = ''
+        if st['prev'] and (args.warm or st.get('prev_is_init')):   # warm start: field + charge globals (stage-1 globals restart at 0)
+            nm, ph, _ = globals_of(st['prev'])
+            gi = ','.join(f'{n}={v:.6g}' for n, v in zip(nm, ph) if n not in S1_GLOB)
+            warm = f"--init {st['prev']}:c" + (f' --glob-init {gi}' if gi else '')
+        body = ' '.join([PY, 'run_stage2.py', '--inputs', shlex.quote(st['data']), '--only-file', IDSF, '--save', s2out, warm, args.s2_args])
+        run_job(body, args.s2_res, f'{args.name}-s2it{k}')
+        if args.dry: break
+        if not os.path.exists(s2out): log(f'stage 2 of outer iteration {k} wrote no {s2out}: stop'); break
+    if st.get('s1_pending') != k + 1:                             # (else: resumed while waiting for this iteration's stage 1)
+        names, phi, sd = globals_of(s2out)
+        moved = {}
+        pv = dict(zip(*globals_of(st['prev'])[:2])) if st['prev'] and not st.get('prev_is_init') else None
+        for n, v, s in zip(names, phi, sd):
+            moved[n] = abs(v) / s if n in S1_GLOB else (abs(v - pv[n]) / s if pv else float('inf'))
+        eff = {n: st['scale'].get(n, 1.) * (1 + v) for n, v in zip(names, phi) if n in S1_GLOB}
+        st['hist'].append(dict(k=k, data=st['data'], scale=st['scale'], phi=dict(zip(names, phi.tolist())), sd=dict(zip(names, sd.tolist())),
+                               moved_over_sd=moved, scale_after=eff))
+        log(f'outer {k}: phi ' + ' '.join(f'{n} {v:+.5f}+-{s:.5f}' for n, v, s in zip(names, phi, sd)))
+        log(f'outer {k}: moved / sd ' + ' '.join(f'{n} {m:.2f}' for n, m in moved.items())
+            + ' | stage-1 globals now nominal x ' + ' '.join(f'{n} {v:.5f}' for n, v in eff.items()))
+        st['prev'] = s2out; st['prev_is_init'] = False
+        if all(m < args.tol for m in moved.values()):
+            log(f'converged at outer iteration {k}: every global moved < {args.tol:.2f} sd'); st['converged'] = True
+            json.dump(st, open(STF, 'w'), indent=1); break
+        if k >= args.max_outer:
+            log('maximum outer iterations reached'); json.dump(st, open(STF, 'w'), indent=1); break
+        st['scale'] = eff; st['s1_pending'] = k + 1              # stage 1 at the new linearisation point
+    fs = ','.join(f'{n}={v:.7g}' for n, v in st['scale'].items())
+    body = ('ID=$SLURM_ARRAY_TASK_ID\n' + ' '.join([PY, 'run_stage1.py', '--ids', f'$(sed -n "$((ID + 1))p" {IDSF})', '--fit-scale', fs,
+                                                    args.s1_args, '--out', f'{OUT}/s1it{k + 1}_$ID.npy']))
+    json.dump(st, open(STF, 'w'), indent=1)
+    todo = [i for i in range(NTASK) if not os.path.exists(f'{OUT}/s1it{k + 1}_{i}.npy')]
+    if todo:
+        run_job(body, args.s1_res, f'{args.name}-s1it{k + 1}', array=','.join(map(str, todo)) + (f'%{args.s1_max}' if args.s1_max else ''))
+    if args.dry: break
+    miss = [i for i in range(NTASK) if not os.path.exists(f'{OUT}/s1it{k + 1}_{i}.npy')]
+    if miss: log(f'stage-1 tasks without output: {miss}: stop (rerun the same command to resume)'); break
+    st['data'] = f'{OUT}/s1it{k + 1}_*.npy'; st['k'] = k + 1; st.pop('s1_pending', None)
+    json.dump(st, open(STF, 'w'), indent=1)
+log('history: ' + json.dumps(st['hist']))
