@@ -22,3 +22,6 @@ outside the volume's x range, for apparent positions just past the anode or cath
 past the anode is rendered at the anode. The segment forwards carry no track angles
 (theta = phi = 0, a track along z), so `forward_segments_local` refuses EMB recombination;
 `forward_segments` evaluates EMB's angular term for that fixed direction and warns once.
+
+The in-repo user is the [SCE calibration](sce-calibration.md) (`calib/banded_gn.py`: the
+track-band loss and normal equations built on these hooks).

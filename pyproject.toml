@@ -31,6 +31,7 @@ dependencies = [
     "hdf5plugin",   # read production output (blosc-zstd default codec)
     "pyyaml",
     "pillow",       # viewer GIF/MP4 export
+    "threadpoolctl",  # calib: single-threaded BLAS for the per-muon host work
 ]
 
 [project.optional-dependencies]
@@ -48,14 +49,14 @@ jaxtpc-export-gif = "viewer.export_gif:main"
 Repository = "https://github.com/DeepLearnPhysics/JAXTPC"
 
 # NOTE: this packages the existing repo-root layout (tools/, production/,
-# profiler/, viewer/) — the `src/jaxtpc/` namespace migration is deferred (see
+# profiler/, viewer/, calib/) — the `src/jaxtpc/` namespace migration is deferred (see
 # docs/PLAN.md). `pip install -e .` (editable) is the supported install today;
 # it keeps the repo on sys.path so the config/ YAMLs and the runtime assets that
 # live outside the package (config/noise_spectrum.npz, config/pixel_response.npz)
 # resolve via their current relative paths. A non-editable wheel needs the asset
 # relocation/declaration described in docs/PLAN.md.
 [tool.setuptools.packages.find]
-include = ["tools*", "production*", "profiler*", "viewer*"]
+include = ["tools*", "production*", "profiler*", "viewer*", "calib*"]
 namespaces = true
 
 [tool.setuptools.package-data]

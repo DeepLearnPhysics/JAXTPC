@@ -116,6 +116,7 @@ nav:
       - Particle generation: differentiable/particle-generation.md
       - Optimization: differentiable/optimization.md
       - Gauss-Newton hooks: differentiable/gauss-newton.md
+      - SCE calibration: differentiable/sce-calibration.md
     - Truth & track hits: truth/track-hits.md
   - Reference:
     - Glossary: reference/glossary.md
