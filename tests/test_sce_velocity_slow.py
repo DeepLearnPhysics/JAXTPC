@@ -54,11 +54,11 @@ def _peak_tick(sim, deposit, params):
 @pytest.mark.skipif(not (has_config and has_kernels), reason='config or kernels missing')
 def test_sce_delta_t_follows_runtime_velocity(tmp_path):
     import yaml
-    from tools.geometry import generate_detector
+    from tools.geometry import generate_detector, get_drift_velocity
     with open(CONFIG_PATH) as f:
         raw = yaml.safe_load(f)
     detector = generate_detector(CONFIG_PATH)
-    v_map = float(raw['simulation']['drift']['velocity'])
+    v_map = get_drift_velocity(raw)                       # cm/us (the YAML is mm/us)
     rate = float(raw['readout']['sampling_rate'])                        # MHz = ticks per us
     sims = {}
     for name, dt in (('dt', DT_US), ('zero', 0.0)):
