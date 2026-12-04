@@ -5,7 +5,7 @@ realistic digitized waveform: **electronics shaping**, **noise injection**, and
 **digitization**. Each is built as a per-volume, per-plane closure at simulator
 construction and runs inside the JIT graph (coherent noise is the one host-side
 exception). The **pixel readout skips this entire chain** — the pixel kernel
-already produces ADC (see [wire vs pixel](../detector/wire-vs-pixel.md)).
+already gives the mean induced current in electron/µs (see [wire vs pixel](../detector/wire-vs-pixel.md)).
 
 Units flow through this chain: the wire response enters as **ENC** (electrons),
 electronics + noise shape it into ADC-scale magnitudes, and digitize quantizes to

@@ -48,8 +48,8 @@ Increase --maxg or run profiler.setup_production.
 ```
 
 Raised on the host in `process_event`. In batch, `run_batch` **catches this, logs
-it as `maxg_overflow`, skips the event**, and reprocesses at a higher `maxg` — so
-a rare tail event is not fatal. Bump `maxg` (or the tiered `maxg_medium`). See
+it as `maxg_overflow`, skips the event**; it is not reprocessed. Bump `maxg` (or the
+tiered `maxg_medium`) and re-run the affected tasks. See
 [capacities → maxg](../concepts/capacities.md#maxg-maxg_medium-groups-per-event).
 
 ### `max_keys` overflow → raise `max_keys`
@@ -59,7 +59,7 @@ track_hits overflow vol 0 plane 2: count=9,412,880 >= max_keys=9,000,000.
 Increase --max-keys or run profiler.setup_production.
 ```
 
-Hard crash in `process_event`. The reported `count` is the **true** cell count, so
+Raised in `process_event` (in batch, `run_batch` logs and skips the event). The reported `count` is the **true** cell count, so
 set `max_keys` above it. `max_keys` is charge-dependent (the profiler estimates it
 without simulating; see the calibration knobs). See
 [capacities → max_keys](../concepts/capacities.md#max_keys-track-hits-box-cell-budget).
@@ -109,7 +109,8 @@ OSError: Unable to synchronously open object (can't read data: filter returned f
 The repo uses an `nbstripout` filter (`.gitattributes: *.ipynb filter=nbstripout`)
 that strips **all cell outputs** on commit, so notebooks in a fresh checkout have
 no rendered figures. This is intentional (keeps diffs clean). To see the plots,
-open the notebook and run it (`Run All`) — every notebook is CI-runnable on
+open the notebook and run it (`Run All`) — every notebook except
+`production/view_production.ipynb` (which reads production output) runs on
 synthetic data, so no external files are needed.
 
 ## CPU vs GPU (JAX device selection)
@@ -122,7 +123,8 @@ environment variable:
 JAX_PLATFORM_NAME=cpu python3 -m pytest tests/ -v -m "not slow"
 
 # Default (GPU) production run:
-python3 production/run_batch.py --data step.h5 --merge-output run0 --events 100
+python3 production/run_batch.py --data step.h5 --merge-output run0 --events 100 \
+    --production-config config/production_cubic_wireplane_config.yaml
 ```
 
 - **Running on CPU unexpectedly / very slow?** JAX fell back to CPU — check your

@@ -17,7 +17,7 @@ shapes, and which post-processing stages run.
 | Sensor-signal units | **ADC** (post-digitize) | **electron/µs** (same pass) |
 | Post-chain | electronics → noise → digitize | **skipped** |
 | Passes | response → post-chain | **single pass** (signal + truth together) |
-| Output format | dense / bucketed / wire-sparse | dense pixel grid |
+| Output format | dense / bucketed / wire-sparse | sparse cells (`pixel_y`, `pixel_z`, `time`, `values`) |
 
 ## Wire readout
 
@@ -96,8 +96,10 @@ applied.
   `{(vol, plane): {'wire', 'time', 'values'}}`. Dense per plane is
   `(num_wires, num_time_steps)`. `num_wires` is derived from geometry and differs
   per plane and per angle.
-- **Pixel** — one grid per volume, `(num_py, num_pz, num_time_steps)` dense; the
-  plane name is simply `('Pixel',)`. There is no U/V/Y split.
+- **Pixel** — one signal per volume, returned by `process_event` as sparse cells
+  `{(vol, 0): {'pixel_y', 'pixel_z', 'time', 'values'}}`; dense (`to_dense`) is
+  `(num_py, num_pz, num_time_steps)`. The plane name is simply `('Pixel',)`.
+  There is no U/V/Y split.
 
 ## Try it
 

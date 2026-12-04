@@ -99,7 +99,7 @@ reported count is correct, so it tells you how high to set it). See
 
 **`maxg` / `maxg_medium`** — Capacity bounding groups per event (the box's first
 dimension); `maxg_medium` is the medium-tier value for tiered routing. Overflow →
-**log-skip & reprocess**. See
+**log & skip** (`run_batch` skips the event; not reprocessed). See
 [capacities](../concepts/capacities.md#maxg-maxg_medium-groups-per-event).
 
 **Merge (track-hits path)** — The non-default alternative to box: per-chunk

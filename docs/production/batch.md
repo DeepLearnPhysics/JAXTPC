@@ -10,8 +10,8 @@ The pipeline is installed as a console script, so these two invocations are
 equivalent:
 
 ```bash
-jaxtpc-batch --data step.h5 --merge-output run0 --events 100 --dataset myrun --outdir output/
-python3 production/run_batch.py --data step.h5 --merge-output run0 --events 100 --dataset myrun --outdir output/
+jaxtpc-batch --data step.h5 --merge-output run0 --events 100 --hits-threshold 10 --dataset myrun --outdir output/
+python3 production/run_batch.py --data step.h5 --merge-output run0 --events 100 --hits-threshold 10 --dataset myrun --outdir output/
 ```
 
 Run from the repository root (the script inserts the repo root on `sys.path`
@@ -186,9 +186,10 @@ active_sim = sim_high if max_ng > maxg_medium else sim_medium
 
 Only events whose largest volume exceeds `maxg_medium` pay the high-tier cost;
 the rest use the medium sim. Both tiers share the GPU sequentially (only one
-runs at a time), and the profiler can emit both a medium (p99) and a high (max
-+ margin) `maxg`. Tiered routing requires the box track-hits path (the default;
-disabled by `--no-box`).
+runs at a time). The profiler sets `maxg` at the p99.95 group count and
+`maxg_medium` at the split that minimizes the benchmarked mean time per event.
+Tiered routing requires the box track-hits path (the default; disabled by
+`--no-box`).
 
 ## See also
 

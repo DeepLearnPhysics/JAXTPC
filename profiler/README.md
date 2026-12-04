@@ -4,8 +4,7 @@ Tools for sizing simulation capacities and generating production configs.
 
 The production sim's capacities (`total_pad`, `max_keys`, `maxg`, box dims, chunk
 sizes, thresholds) must be sized for the data — otherwise the sim raises
-`RuntimeError` (`total_pad`), reprocesses (`maxg`), or refuses the event (`max_keys`)
-at runtime. The profiler scans the data and benchmarks the sim to set them.
+`RuntimeError` at runtime (`run_batch` logs and skips that event). The profiler scans the data and benchmarks the sim to set them.
 
 ## Quick start
 
@@ -146,8 +145,9 @@ python3 profiler/scan_values.py --config config/cubic_pixel_config.yaml --data r
 - **`find_optimal_chunks`** — divisor search → `response_chunk` (track_hits off),
   `hits_chunk` (track_hits on), timed on the GPU.
 - **`threshold_analysis`** — one sim, then post-process sweeps → `hits_threshold`
-  (hits charge loss), `threshold_adc` (sparse signal loss). Keeps the largest threshold
-  losing ≤1%.
+  (hits charge loss), `threshold_adc` (sparse signal loss). `setup_production
+  --run-thresholds` keeps the largest threshold losing ≤1%; standalone, save chosen
+  values with `--save-config --save-corr/--save-adc`.
 - Aux/diagnostic: `sweep_chunks(_2d)`, `bench_fit` (GPU timing/peak-mem probes).
 
 ## Production config format
@@ -158,7 +158,7 @@ total_pad: 450000
 response_chunk: 28125
 hits_chunk: 28125
 max_keys: 9000000
-maxg: 110000          # group-bucket capacity (p99.95; rare overflow -> reprocess)
+maxg: 110000          # group-bucket capacity (p99.95; rare overflow -> event logged and skipped)
 maxg_medium: 50000    # tiered routing: medium-tier maxg
 inter_thresh: 1.0     # in-JIT box cell threshold   (ENC wire / e/µs pixel)
 threshold_adc: 2.0    # sparse sensor output cutoff (ADC wire / e/µs pixel)
@@ -188,7 +188,7 @@ See `CLAUDE.md` "Units convention".
 ## Overflow protection
 
 - **`total_pad`** — deposits exceed capacity → `RuntimeError` at load.
-- **`maxg`** — n_groups exceeds capacity → logged; sized at p99.95 so reprocess the rare tail.
+- **`maxg`** — n_groups exceeds capacity → `RuntimeError`; `run_batch` logs and skips the event (nothing reprocesses it). Sized at p99.95 so only a rare tail is skipped; re-run those tasks with a larger `maxg` to recover them.
 - **`max_keys`** — box-cell count exceeds capacity → `RuntimeError`; `run_batch` logs and
   skips the event. Size with `compare_max_keys` on the tail.
 
