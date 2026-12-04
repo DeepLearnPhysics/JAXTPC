@@ -57,8 +57,7 @@ JAXTPC/
 │   ├── dune_fd1_config.yaml          # DUNE Far Detector
 │   ├── cubic_pixel_config.yaml       # Pixel readout test config
 │   ├── production_*.yaml             # Profiler-tuned production configs (incl. doraemon)
-│   ├── noise_spectrum.npz            # Empirical noise spectral shape
-│   └── sce_jaxtpc.h5                 # Space charge effect correction maps
+│   └── noise_spectrum.npz            # Empirical noise spectral shape
 ├── viewer/                       # Interactive 3D/2D HTML viewer + GIF/MP4 export
 ├── scripts/                      # Standalone utilities (e.g. wire-geometry export)
 ├── slurm/                        # SLURM array drivers for batch production
@@ -167,7 +166,7 @@ signals = simulator.forward_segments(params, positions_mm, de, dx=5.0)
 - **Electronics response**: RC-RC convolution via sparse FFT
 - **Intrinsic noise**: Wire-length-dependent noise model (MicroBooNE)
 - **ADC digitization**: Configurable bit depth, pedestal, gain
-- **Space charge effects**: Per-volume SCE maps loaded in local frame
+- **Space charge effects**: Per-volume or shared SCE maps (user-supplied HDF5, none ships), local frame, each distinct map kept once in `SimParams.sce_models`
 - **Track correspondence**: Group-based 3D-to-2D mapping with Q_s disaggregation fractions
 - **Differentiable path**: `jax.remat` + scan for gradients through all physics parameters
 - **Threaded production**: Overlapped GPU simulation with CPU save workers

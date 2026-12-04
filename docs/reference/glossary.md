@@ -147,7 +147,7 @@ recompilation. Contrast `SimParams`. See
 [config vs params](../architecture/config-vs-params.md).
 
 **`SimParams`** — The **dynamic** physics parameters passed as a JIT argument
-(velocity, lifetime, diffusion, recombination scalars, optional NN/SCE models).
+(velocity, lifetime, diffusion, recombination scalars, optional NN response models, SCE maps).
 Changeable without recompiling (the production path fixes its diffusion table at
 construction). See
 [config vs params](../architecture/config-vs-params.md).

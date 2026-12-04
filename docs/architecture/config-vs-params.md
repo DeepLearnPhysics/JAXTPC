@@ -12,7 +12,7 @@ recompilation).
 |---|---|---|
 | **Role** | Static configuration | Tunable physics |
 | **How it reaches JIT** | Captured in the closure at `DetectorSimulator.__init__` | Passed as the JIT argument each call |
-| **Contents** | Array dims, mode flags, per-volume `VolumeGeometry`, plane names, output format | velocity, lifetime, diffusion coeffs, recombination params, optional NN / SCE models |
+| **Contents** | Array dims, mode flags, per-volume `VolumeGeometry`, plane names, output format | velocity, lifetime, diffusion coeffs, recombination params, optional NN response models, SCE maps |
 | **Change cost** | **New closure → JIT recompilation** | **No recompilation** |
 | **Built by** | `create_sim_config(detector_config, ...)` | `create_sim_params(detector_config, ...)` |
 | **Differentiable?** | No | Yes (velocity, lifetime, diffusion, recombination carry gradients) |
@@ -95,7 +95,7 @@ class SimParams(NamedTuple):
     diffusion_trans_cm2_us; diffusion_long_cm2_us
     recomb_params        # ModifiedBoxParams, EMBParams or BirksParams
     response_models      # {(vol_idx, plane_type): eqx.Module} or None
-    sce_models           # tuple of per-volume models, or None
+    sce_models           # SCEMaps (space-charge maps) or None
 ```
 
 `create_sim_params(detector_config, recombination_model=..., response_models=...,
@@ -105,7 +105,7 @@ bundle by model name — `ModifiedBoxParams` for `'modified_box'`/`'passthrough'
 lifetime ms → µs).
 
 Everything in `SimParams` can change between calls **without recompiling**: sweep
-electron lifetime, retune recombination, or swap SCE/NN models and the same
+electron lifetime, retune recombination, or swap NN response models or SCE maps of the same shapes and the same
 compiled function runs. In the differentiable path
 ([`forward`](execution-paths.md)), these scalars are exactly the parameters that
 carry gradients.

@@ -117,7 +117,8 @@ Its job is orchestration, not physics:
    turns the tuple of per-volume `VolumeDeposits` into leading-axis-stacked
    arrays for `iterate`.
 2. **Call `_calculator_jit(sim_params, stacked_deps, noise_key)`** — the single
-   compiled function. Everything physics happens inside here.
+   compiled function. SCE maps travel in `sim_params.sce_models` (the distinct
+   maps stay a loop-invariant operand; only a per-volume record is scanned). Everything physics happens inside here.
 3. **Host-side unstack + overflow checks.** Signals and track-hits are unstacked
    into `{(vol, plane): …}` dicts. This is where the capacity **overflow
    `RuntimeError`s** are raised — `max_active_buckets`, `max_keys`, and `maxg`
