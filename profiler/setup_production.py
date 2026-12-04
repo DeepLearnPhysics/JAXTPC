@@ -579,6 +579,7 @@ def main():
         from tools.simulation import DetectorSimulator
         from tools.config import create_track_hits_config
         from tools.loader import load_event
+        from tools.output import to_sparse
         from profiler.timing import sync_result
         from profiler.threshold_analysis import (
             collect_corr_values, collect_signal_values, auto_thresholds,
@@ -642,7 +643,9 @@ def main():
             sync_result(response_signals)
 
             corr_results = analyze_corr_threshold(
-                track_hits_raw, thresh_sim.config, corr_thresholds, args.threshold_adc)
+                track_hits_raw, thresh_sim.config, corr_thresholds,
+                to_sparse(response_signals, thresh_sim.config,
+                          threshold_adc=args.threshold_adc))
             if all_corr is None:
                 all_corr = [{k: 0.0 for k in r} for r in corr_results]
                 for j, r in enumerate(corr_results):
