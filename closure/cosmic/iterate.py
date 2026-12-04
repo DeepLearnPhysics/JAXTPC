@@ -7,15 +7,17 @@ globals; gain and recombination are stage 2's own, they need no stage-1 rerun). 
 moved by less than --tol x its sd (|phi| itself: the move of the linearisation point) and that stage 2 converged
 (run_stage2's convergence status). The charge globals (gain, alpha, beta) do not enter the test: they are not fed
 back, and their change from the previous stage 2 (logged) jitters by ~1 sd with the stage-1 re-runs. A stage 2 that
-did not converge never ends the loop; it continues to --max-outer.
+did not converge never ends the loop; it continues to --max-outer. Outer iterations are numbered 0 .. --max-outer, so
+--max-outer N runs at most N + 1 stage 2s (and N stage-1 re-runs).
 
   python3 iterate.py --name it300 --start-data 'out/s1_*.npy' --start-scale lifetime_us=0.9,velocity_cm_us=1.005 \\
       --ids-file ids300.txt --s1-args '--truth <truth.npz> <generator settings>' --s2-args '--truth <truth.npz>' \\
       --s1-res '<sbatch resources>' --s2-res '<sbatch resources>' [--sif <container>] --out-dir out/it300 --log-dir logs
 
-Outputs: <out-dir>/s1it<k>_<task>.npy (stage 1 of outer iteration k; part_s1it<k>_<task>.npy until the task exits cleanly), <out-dir>/s2it<k>.npz (stage 2), iterate.log, and
-state.json after each step (rerunning the same command resumes from it). The driver itself only submits and waits
-(sbatch --wait): run it as a small CPU job or in the background.
+Outputs: <out-dir>/s1it<k>_<task>.npy (stage 1 of outer iteration k), <out-dir>/s2it<k>.npz (stage 2), iterate.log, and
+state.json after each step (rerunning the same command resumes from it; the muon ids, --per-task and --s1-args are
+stored there and a rerun with different ones is refused). The driver itself only submits and waits (sbatch --wait):
+run it as a small CPU job or in the background.
 """
 import argparse
 import json
@@ -46,7 +48,7 @@ ap.add_argument('--s1-res', required=True, help='sbatch options of a stage-1 arr
 ap.add_argument('--s2-res', required=True, help='sbatch options of the stage-2 job')
 ap.add_argument('--s1-retries', type=int, default=3, help='resubmit stage-1 tasks that ended without output this many times')
 ap.add_argument('--s1-max', type=int, default=0, help='at most this many stage-1 array tasks at once (0: no limit)')
-ap.add_argument('--max-outer', type=int, default=5)
+ap.add_argument('--max-outer', type=int, default=5, help='last outer iteration index (at most this + 1 stage 2s)')
 ap.add_argument('--tol', type=float, default=1 / 3)
 ap.add_argument('--out-dir', required=True)
 ap.add_argument('--log-dir', required=True)
@@ -69,6 +71,13 @@ def kv(s): return {k: float(v) for k, v in (x.split('=') for x in s.split(',') i
 
 
 ids = [int(v) for v in open(args.ids_file).read().split()] if args.ids_file else list(range(args.n_muons))
+STF = f'{OUT}/state.json'
+RUN = dict(ids=ids, per_task=args.per_task, s1_args=args.s1_args)     # what the stage-1 task files mean: fixed for a run
+if os.path.exists(STF):
+    _old = json.load(open(STF)).get('run')
+    if _old is not None and _old != RUN:
+        _bad = [k_ for k_ in RUN if _old.get(k_) != RUN[k_]]
+        raise SystemExit(f'{STF}: this run was started with different {", ".join(_bad)}; use a new --out-dir (or the original arguments)')
 IDSF = f'{OUT}/ids.txt'
 with open(IDSF, 'w') as f:
     for r in range(0, len(ids), args.per_task): print(' '.join(map(str, ids[r:r + args.per_task])), file=f)
@@ -92,16 +101,19 @@ def run_job(body, res, name, array=None):
 
 
 def run_s1(j, fs):
-    """Stage 1 at --fit-scale fs into <OUT>/s1it<j>_<task>.npy. run_stage1 saves after every muon, so each task writes
-    part_s1it<j>_<task>.npy and renames it only when it exits cleanly: a preempted task leaves no s1it file (a partial
-    output would pass the existence check). Tasks without output are resubmitted up to --s1-retries times. Returns the
-    tasks still missing.
+    """Stage 1 at --fit-scale fs into <OUT>/s1it<j>_<task>.npy. run_stage1 saves after every muon, so each job writes its
+    own part_s1it<j>_<task>.<job id>.npy, resumes from every earlier part file of the task (the muons already fitted are
+    kept, not refitted) and renames its part file only when it exits cleanly: a preempted task leaves no s1it file (a
+    partial output would pass the existence check). Tasks without output are resubmitted up to --s1-retries times.
+    Returns the tasks still missing.
     Preempted tasks end CANCELLED, not requeued, so a missing output after sbatch --wait is the normal case. If a task were
-    requeued instead (sbatch --wait can return before a requeued task reruns), the retry would submit a duplicate of it;
-    both write the same output, the later rename wins."""
-    out, part = f'{OUT}/s1it{j}_$ID.npy', f'{OUT}/part_s1it{j}_$ID.npy'
+    requeued instead (sbatch --wait can return before a requeued task reruns), the retry would run a duplicate of it: the
+    two write different part files (their own job ids) and each renames a complete output, so the later rename wins."""
+    out, part = f'{OUT}/s1it{j}_$ID.npy', f'{OUT}/part_s1it{j}_$ID.$SLURM_JOB_ID.npy'
     body = ('ID=$SLURM_ARRAY_TASK_ID\n' + ' '.join([PY, 'run_stage1.py', '--ids', f'$(sed -n "$((ID + 1))p" {IDSF})']
-                                                   + (['--fit-scale', fs] if fs else []) + [args.s1_args, '--out', part]) + f'\nmv {part} {out}')
+                                                   + (['--fit-scale', fs] if fs else [])
+                                                   + [args.s1_args, '--resume', f'"{OUT}/part_s1it{j}_$ID.*.npy"', '--out', part])
+            + f'\nmv {part} {out}')
     missing = lambda: [i for i in range(NTASK) if not os.path.exists(f'{OUT}/s1it{j}_{i}.npy')]
     for r in range(1 + args.s1_retries):
         todo = missing()
@@ -124,9 +136,9 @@ def s2_converged(fn):
     return bool(z['converged']), str(z['conv_reason'])
 
 
-STF = f'{OUT}/state.json'
 st = json.load(open(STF)) if os.path.exists(STF) else dict(k=0, data=args.start_data, scale=kv(args.start_scale), hist=[],
                                                            prev=args.s2_init or None, prev_is_init=bool(args.s2_init))
+st['run'] = RUN
 if args.start_s1 and st['k'] == 0 and not os.path.exists(f'{OUT}/s2it0.npz'):   # iteration-0 stage 1 at --start-scale
     miss = run_s1(0, ','.join(f'{n}={v:.7g}' for n, v in st['scale'].items()))
     if miss and not args.dry: log(f'stage-1 (iteration 0) tasks without output: {miss}: stop (rerun to resume)'); raise SystemExit(1)
@@ -146,20 +158,19 @@ while True:
         if not os.path.exists(s2out): log(f'stage 2 of outer iteration {k} wrote no {s2out}: stop'); break
     if st.get('s1_pending') != k + 1:                             # (else: resumed while waiting for this iteration's stage 1)
         names, phi, sd = globals_of(s2out)
-        moved = {}
-        pv = dict(zip(*globals_of(st['prev'])[:2])) if st['prev'] and not st.get('prev_is_init') else None
-        for n, v, s in zip(names, phi, sd):
-            moved[n] = abs(v) / s if n in S1_GLOB else (abs(v - pv[n]) / s if pv else float('inf'))
-        eff = {n: st['scale'].get(n, 1.) * (1 + v) for n, v in zip(names, phi) if n in S1_GLOB}
+        moved = {n: abs(v) / s for n, v, s in zip(names, phi, sd) if n in S1_GLOB}   # the globals fed back into stage 1
+        # the next linearisation point: the fitted stage-1 globals moved, every other entry of the current scale kept
+        eff = {**st['scale'], **{n: st['scale'].get(n, 1.) * (1 + v) for n, v in zip(names, phi) if n in S1_GLOB}}
         s2c, s2why = s2_converged(s2out)
-        st['hist'].append(dict(k=k, data=st['data'], scale=st['scale'], phi=dict(zip(names, phi.tolist())), sd=dict(zip(names, sd.tolist())),
-                               moved_over_sd=moved, scale_after=eff, s2_converged=s2c, s2_reason=s2why))
+        st['hist'] = [h for h in st['hist'] if h['k'] != k] + [   # (a rerun of a finished run replaces, not repeats, its entry)
+            dict(k=k, data=st['data'], scale=st['scale'], phi=dict(zip(names, phi.tolist())), sd=dict(zip(names, sd.tolist())),
+                 moved_over_sd=moved, scale_after=eff, s2_converged=s2c, s2_reason=s2why)]
         log(f'outer {k}: phi ' + ' '.join(f'{n} {v:+.5f}+-{s:.5f}' for n, v, s in zip(names, phi, sd)))
-        log(f'outer {k}: moved / sd ' + ' '.join(f'{n} {m:.2f}' for n, m in moved.items())
-            + ' | stage-1 globals now nominal x ' + ' '.join(f'{n} {v:.5f}' for n, v in eff.items()))
+        log(f'outer {k}: stage-1 globals moved / sd ' + ' '.join(f'{n} {m:.2f}' for n, m in moved.items())
+            + ' | now nominal x ' + ' '.join(f'{n} {v:.5f}' for n, v in eff.items()))
         log(f"outer {k}: stage 2 {'converged' if s2c else 'NOT CONVERGED'}: {s2why}")
         st['prev'] = s2out; st['prev_is_init'] = False
-        fed = [n for n in moved if n in S1_GLOB]               # the globals fed back into stage 1
+        fed = list(moved)
         if fed and all(moved[n] < args.tol for n in fed):
             if s2c:
                 log(f'converged at outer iteration {k}: every stage-1 global ({", ".join(fed)}) moved < {args.tol:.2f} sd')

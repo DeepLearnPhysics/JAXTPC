@@ -17,6 +17,8 @@ Saves {muon id: {mu: truth, fit: calib.stage1 fit record, pulls: honesty checks}
 Run: python3 closure/cosmic/run_stage1.py --muons 20 --first 0 --truth <truth.npz> --out x_0.npy
 """
 import argparse
+import glob
+import os
 import time
 
 import numpy as np
@@ -64,6 +66,7 @@ ap.add_argument('--dch', type=int, default=32)
 ap.add_argument('--truth', required=True, help='truth field (calib.truth.make_field)')
 ap.add_argument('--seed', type=int, default=0)
 ap.add_argument('--out', default='')
+ap.add_argument('--resume', default='', help='glob of earlier outputs of the same muons and settings: their muons are kept, not refitted')
 # generation-only physics (the fit keeps the nominal simulator): model-mismatch tests
 ap.add_argument('--fit-scale', default='', help='image model at SimParams x factors, e.g. velocity_cm_us=1.00195,lifetime_us=0.9 '
                '(re-linearisation at a stage-2 estimate); sensitivities are relative to it')
@@ -338,8 +341,19 @@ def reg_scan(f, obs, L_cm, KO=None, tag=''):
     return t[0:3], t[3:6], t[iq], pos, moved
 
 
+def save(res):                                               # atomic: a job killed mid-write leaves the previous file
+    tmp = args.out[:-4] + f'.tmp{os.getpid()}.npy'; np.save(tmp, res, allow_pickle=True); os.replace(tmp, args.out)
+
+
+IDS = list(args.ids if args.ids else range(args.first, args.first + args.muons))
 RES = {}
-for i in (args.ids if args.ids else range(args.first, args.first + args.muons)):
+for fp in sorted(glob.glob(args.resume)) if args.resume else []:   # muons already fitted by earlier jobs of this task
+    try: R0 = np.load(fp, allow_pickle=True).item()
+    except Exception as e: log(f'[resume] {fp}: unreadable ({type(e).__name__}), skipped'); continue
+    new = {i: r for i, r in R0.items() if i in IDS and i not in RES}; RES.update(new)
+    log(f'[resume] {fp}: {len(new)} muons kept {sorted(new)}')
+for i in IDS:
+    if i in RES: continue
     t0 = time.time()
     mu = make_muon(i)
     try:                                                      # one bad muon must not cost the batch
@@ -418,6 +432,6 @@ for i in (args.ids if args.ids else range(args.first, args.first + args.muons)):
         f'{np.sqrt(np.mean(pz["cum_z"] ** 2)):.2f}, mean z {np.mean(pz["cum_z"]):+.2f} | {time.time() - t0:.0f} s')
     f['fit_scale'] = FIT_SCALE
     RES[i] = dict(mu=mu, fit=f, pulls=pz)
-    if args.out:
-        np.save(args.out, RES, allow_pickle=True)
+    if args.out: save(RES)
+if args.out: save(RES)
 log(f'done: {len(RES)} muons saved to {args.out}')
