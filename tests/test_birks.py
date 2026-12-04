@@ -176,6 +176,7 @@ class TestBirksSimulator:
         assert sim.recomb_model == 'birks'
         assert isinstance(sim.default_sim_params.recomb_params, BirksParams)
 
+    @pytest.mark.slow
     @pytest.mark.requires_kernels
     def test_pixel_process_event(self):
         """Small pixel detector (native pitch, 64 x 64 pixels): Birks charge and signal."""
@@ -234,6 +235,7 @@ def birks_gradients(compact_detector, synthetic_tracks):
         jax.config.update("jax_enable_x64", was_enabled)
 
 
+@pytest.mark.slow
 class TestBirksForwardGradients:
 
     @pytest.mark.parametrize("field", [

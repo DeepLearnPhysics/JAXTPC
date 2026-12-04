@@ -62,7 +62,7 @@ kernel into a `(num_wires, num_time_steps)` array per plane.
 ## E
 
 **ENC** — Equivalent Noise Charge, i.e. electrons. The **wire** hits stage is in
-ENC (hundreds–thousands of electrons); pixel hits are in ADC instead. This is the
+ENC (hundreds–thousands of electrons); pixel hits are in electron/µs (`pixel_units`) instead. This is the
 single most common units gotcha. See [units](../physics/units.md).
 
 **EMB** — Ell-Modified-Box recombination model (ICARUS 2024): adds an angular

@@ -42,7 +42,7 @@ deposits becomes readout signals, using real function names:
 Two conventions account for most confusion:
 
 - **[Units (ENC vs ADC)](physics/units.md)** — wire hits are in electrons (ENC),
-  pixel hits are in ADC; thresholds mean different things per readout.
+  pixel hits are in electron/µs (`pixel_units`); thresholds mean different things per readout.
 - **[Coordinates & frames](concepts/coordinates.md)** — positions are
   volume-local/centered; this is load-bearing for the whole pipeline.
 
