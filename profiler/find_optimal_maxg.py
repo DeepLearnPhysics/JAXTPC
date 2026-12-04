@@ -5,7 +5,7 @@ the group-as-bucket track-hits path, WITHOUT the simulation.
 Two parameters, two axes (orthogonal):
   MAXG       = max group count per (event, volume).  Readout-INDEPENDENT
                (groups come from deposits/tracks).  Set at p99.95; the sim
-               raises maxg_overflow for rarer events -> log + reprocess.
+               raises maxg_overflow for rarer events -> logged and skipped.
   box dims   = per-group local footprint + kernel.  Readout-SPECIFIC:
                pixel -> (BPY, BPZ, BT) from (py, pz, tick) extents + 3x3x69 kernel
                wire  -> (BW, BT)       from (wire, tick) extents + (2Kw+1)x(2Kt+1)
@@ -287,7 +287,7 @@ def main():
     for p in [50, 90, 99, 99.9, 99.95, 100]:
         print(f'    p{p:<6}= {int(np.percentile(ng, p)):>9,}')
     print(f'  Suggested MAXG (p{args.pctile} -> {args.round_to:,}) = {maxg:,}  '
-          f'(overflow {100*np.mean(ng>maxg):.3f}% -> reprocess)')
+          f'(overflow {100*np.mean(ng>maxg):.3f}% -> skipped)')
     if info.get('box_dims'):
         # Informational only: the simulator now derives per-group box dims
         # analytically from the group definition + geometry at construction

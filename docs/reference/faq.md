@@ -48,8 +48,8 @@ Increase --maxg or run profiler.setup_production.
 ```
 
 Raised on the host in `process_event`. In batch, `run_batch` **catches this, logs
-it as `maxg_overflow`, skips the event**, and reprocesses at a higher `maxg` — so
-a rare tail event is not fatal. Bump `maxg` (or the tiered `maxg_medium`). See
+it as `maxg_overflow`, skips the event**; it is not reprocessed. Bump `maxg` (or the
+tiered `maxg_medium`) and re-run the affected tasks. See
 [capacities → maxg](../concepts/capacities.md#maxg-maxg_medium-groups-per-event).
 
 ### `max_keys` overflow → raise `max_keys`
@@ -59,7 +59,7 @@ track_hits overflow vol 0 plane 2: count=9,412,880 >= max_keys=9,000,000.
 Increase --max-keys or run profiler.setup_production.
 ```
 
-Hard crash in `process_event`. The reported `count` is the **true** cell count, so
+Raised in `process_event` (in batch, `run_batch` logs and skips the event). The reported `count` is the **true** cell count, so
 set `max_keys` above it. `max_keys` is charge-dependent (the profiler estimates it
 without simulating; see the calibration knobs). See
 [capacities → max_keys](../concepts/capacities.md#max_keys-track-hits-box-cell-budget).

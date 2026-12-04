@@ -19,13 +19,19 @@ sizing and why the failure modes differ.
 
 Each capacity bounds one array dimension, and each has a distinct overflow path:
 **crash** (hard `RuntimeError`, event fails), **log-skip** (raise on host,
-caught by `run_batch`, event logged and reprocessed), or **truncate** (result
+caught by `run_batch`, event logged and skipped), or **truncate** (result
 is clipped and a warning is logged).
+
+In `run_batch` every one of these `RuntimeError`s (load-time `total_pad`, and `maxg`,
+`max_keys`, `max_buckets` in `process_event`) is caught: the event is written to the
+overflow CSV and skipped, and the run continues. Nothing reprocesses it; to recover
+it, re-run the affected files or tasks with larger capacities (dprod:
+`dprod tasks <stage> --missing`, then `dprod reset-stage <stage> --tasks ...`).
 
 | Capacity | Bounds | Where checked | Overflow path |
 |---|---|---|---|
 | `total_pad` | deposits per volume (leading array dim) | `tools/loader.py` (load time) | **crash** — `RuntimeError` at load |
-| `maxg` / `maxg_medium` | groups per event (box first dim) | `process_event` host check | **log-skip** — `RuntimeError`, reprocess at higher `maxg` |
+| `maxg` / `maxg_medium` | groups per event (box first dim) | `process_event` host check | **log-skip** — `RuntimeError`, event skipped |
 | `max_keys` | track-hits box-cell budget | `process_event` host check | **crash** — `RuntimeError` (count still correct) |
 | `max_buckets` | active buckets (bucketed mode only) | `process_event` host check | **crash** — `RuntimeError` |
 | `response_chunk` / `hits_chunk` | `fori_loop` chunk size | simulator `__init__` | **crash at construction** — must divide `total_pad` |
@@ -36,7 +42,7 @@ flowchart LR
     D[deposits] -->|per volume| TP[total_pad<br/>load-time]
     TP -->|crash| X1[RuntimeError at load]
     D -->|per event| MG[maxg<br/>box dim 0]
-    MG -->|log-skip| X2[reprocess higher maxg]
+    MG -->|log-skip| X2[event skipped + logged]
     D -->|track-hits| MK[max_keys<br/>cell budget]
     MK -->|crash| X3[RuntimeError]
     D -->|bucketed mode| MB[max_buckets]
@@ -74,15 +80,15 @@ after load) and raised.
 medium or high simulator per event by exact group count); it bounds the same
 array, just for the smaller-capacity simulator.
 
-!!! warning "Overflow: log & reprocess"
+!!! warning "Overflow: log & skip"
     ```text
     maxg overflow vol 0: n_groups=118,204 >= maxg=110,000.
     Increase --maxg or run profiler.setup_production.
     ```
-    `run_batch` catches this, logs it as `maxg_overflow`, **skips** the event,
-    and it is reprocessed at a higher `maxg`. `maxg` is sized generously
-    (p99.95 of the group distribution) precisely so only a rare tail hits this
-    and pays the reprocess cost.
+    `run_batch` catches this, logs it as `maxg_overflow` and **skips** the event;
+    it is not reprocessed. `maxg` is sized generously (p99.95 of the group
+    distribution) so only a rare tail is skipped; to recover it, re-run the
+    affected tasks with a larger `maxg`.
 
 ### `max_keys` — track-hits box-cell budget
 
