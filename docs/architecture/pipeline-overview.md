@@ -42,7 +42,7 @@ dotted branch and skips the entire bracketed wire post-processing chain.
 ### 1. Recombination — `dE, dx → Q, L`
 
 Each energy deposit becomes ionization electrons `Q` and scintillation photons
-`L`. Two models are available (`modified_box` and the angular-aware `emb`),
+`L`. Three models are available (`modified_box`, the angular-aware `emb`, and `birks`),
 selected via `SimParams.recomb_params`. Padding deposits (`de = 0`) produce zero
 charge, and the single `n_actual` mask is applied here in
 `compute_volume_physics`.

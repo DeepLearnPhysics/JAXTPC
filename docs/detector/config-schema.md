@@ -75,13 +75,15 @@ simulation:
     transverse_diffusion: 12.0    # cm^2/s
     electron_lifetime: 10.0       # ms
   charge_recombination:
-    model: emb                    # 'modified_box' | 'emb' | 'passthrough'     (8)
+    model: emb                    # 'modified_box' | 'emb' | 'birks' | 'passthrough'     (8)
     recomb_parameters:
       alpha: 0.93                 # Modified Box (ArgoNeuT)
       beta: 0.212
       alpha_emb: 0.904            # Ellipsoid Modified Box (ICARUS 2024)
       beta_90: 0.204
       R_anisotropy: 1.25
+      A_birks: 0.8                # Birks (ICARUS 2004)
+      k_birks: 0.0486             # (kV/cm)(g/cm^2)/MeV
 
 medium:
   type: liquid_argon
@@ -185,8 +187,8 @@ for non-origin-centered volumes. See
 | `drift.longitudinal_diffusion` | cm²/s | Longitudinal diffusion coefficient. |
 | `drift.transverse_diffusion` | cm²/s | Transverse diffusion coefficient. |
 | `drift.electron_lifetime` | ms | Attenuation lifetime. |
-| `charge_recombination.model` | str | `modified_box`, `emb`, or `passthrough`. |
-| `charge_recombination.recomb_parameters` | dict | `alpha`, `beta` (Modified Box) + `alpha_emb`, `beta_90`, `R_anisotropy` (EMB). |
+| `charge_recombination.model` | str | `modified_box`, `emb`, `birks`, or `passthrough`. |
+| `charge_recombination.recomb_parameters` | dict | `alpha`, `beta` (Modified Box) + `alpha_emb`, `beta_90`, `R_anisotropy` (EMB) + `A_birks`, `k_birks` (Birks). Only the chosen model's keys are required. |
 
 Optional `simulation.coherent_noise` (see `cubic_wireplane_config.yaml`) carries
 the coherent per-group noise parameters (`group_size`, `beta`, `rms_adc`,

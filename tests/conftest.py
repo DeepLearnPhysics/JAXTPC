@@ -20,6 +20,7 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "slow: marks tests as slow (deselect with '-m \"not slow\"')")
     config.addinivalue_line("markers", "requires_config: test needs the YAML config file")
     config.addinivalue_line("markers", "requires_kernels: test needs response kernel NPZ files")
+    config.addinivalue_line("markers", "requires_larndsim: needs the larnd-sim-jax reference tree on PYTHONPATH")
 
 
 # ---------------------------------------------------------------------------

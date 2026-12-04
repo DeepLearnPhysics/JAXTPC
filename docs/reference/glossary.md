@@ -21,6 +21,10 @@ the default track-hits path). See [capacities](../concepts/capacities.md#buckete
 
 ## B
 
+**Birks** — Birks-law recombination model (ICARUS 2004):
+`R = A_B / (1 + k_B/(ρ·E)·dE/dx)`, no angular dependence; larnd-sim's default
+model. See [recombination](../physics/recombination.md).
+
 **Box (track-hits path)** — The default group-as-bucket track-hits mode: each
 group gets a fixed footprint tile (the *box dims*) indexed by `group_id`. Bounds
 `maxg` (groups/event) and `max_keys` (non-zero cell budget). Contrast **merge**
@@ -103,13 +107,13 @@ sensor-hit merging (`merge_chunk_sensor_hits`). Live but off by default. See
 [track-hits](../truth/track-hits.md).
 
 **Modified Box** — The ArgoNeuT recombination model: `ξ = β/(ρ·E)·dE/dx`, no
-angular dependence. One of the two physical models. See
+angular dependence. One of the three physical models. See
 [recombination](../physics/recombination.md).
 
 ## P
 
 **`passthrough`** — Recombination "model" that skips recombination and returns
-charge directly — a debugging/idealized option alongside `modified_box` and `emb`.
+charge directly — a debugging/idealized option alongside `modified_box`, `emb` and `birks`.
 
 **Pedestal** — The per-plane DC offset added during digitization; the ADC baseline
 a signal rides on. Applied in `_digitize_signal` (round + pedestal + clip).
@@ -122,7 +126,7 @@ individual deposits. See [track-hits](../truth/track-hits.md).
 
 ## R
 
-**Recombination models** — `modified_box`, `emb`, or `passthrough` (set in the
+**Recombination models** — `modified_box`, `emb`, `birks`, or `passthrough` (set in the
 YAML under `charge_recombination.model`). See
 [recombination](../physics/recombination.md).
 

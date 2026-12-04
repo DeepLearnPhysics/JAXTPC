@@ -74,7 +74,7 @@ simulation:
     transverse_diffusion: 12.0  # cm^2/s (community standard)
     electron_lifetime: 10.0  # ms (conservative default; SBND sim uses 35 ms)
   charge_recombination:
-    model: emb  # Options: 'modified_box' (ArgoNeuT), 'emb' (ICARUS)
+    model: emb  # Options: 'modified_box' (ArgoNeuT), 'emb' (ICARUS), 'birks'
     recomb_parameters:
       # Standard Modified Box (ArgoNeuT 2013, JINST 8 P08005)
       alpha: 0.93   # dimensionless
@@ -83,6 +83,9 @@ simulation:
       alpha_emb: 0.904      # dimensionless
       beta_90: 0.204        # (kV/cm)(g/cm^2)/MeV (at phi=90 deg)
       R_anisotropy: 1.25    # ellipsoid anisotropy parameter
+      # Birks law (ICARUS 2004, NIM A 523 (2004) 275)
+      A_birks: 0.8          # dimensionless
+      k_birks: 0.0486       # (kV/cm)(g/cm²)/MeV
 
 medium:
   type: liquid_argon
