@@ -1,8 +1,8 @@
 # Internal I/O formats
 
 Event data has one HDF5 format: the production pipeline
-(`production/save.py` writers, `production/load.py` readers; `sensor` / `step` /
-`hits` [+ `labl`] files, any number of volumes, wire or pixel). The writers take an
+(`production/save.py` writers, `production/load.py` readers; `sensor` / `hits` /
+`step_deposit` files, any number of volumes, wire or pixel). The writers take an
 open `h5py.File`, so they also work for saving a few events from a notebook. See
 [Production data formats](../production/data-formats.md).
 

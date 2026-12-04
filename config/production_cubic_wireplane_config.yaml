@@ -10,5 +10,5 @@ maxg_medium: 180000       # tiered mode: p99 of n_groups; 99% of events route he
 # CLAUDE.md "Units convention".
 inter_thresh: 1.0         # ENC (wire): in-JIT box compaction filter on hits charge
 threshold_adc: 0.2        # ADC (wire sensor sparse output, post-digitize)
-hits_threshold: 1.0       # ENC (wire hits CSR encode)
+hits_threshold: 1.0       # ENC (wire hits cut, save.select_hits)
 max_buckets: 1000

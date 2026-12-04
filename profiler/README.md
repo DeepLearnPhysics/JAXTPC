@@ -146,8 +146,9 @@ python3 profiler/scan_values.py --config config/cubic_pixel_config.yaml --data r
 - **`find_optimal_chunks`** — divisor search → `response_chunk` (track_hits off),
   `hits_chunk` (track_hits on), timed on the GPU.
 - **`threshold_analysis`** — one sim, then post-process sweeps → `hits_threshold`
-  (hits charge loss), `threshold_adc` (sparse signal loss). Keeps the largest threshold
-  losing ≤1%.
+  (hits charge loss), `threshold_adc` (sparse signal loss). `setup_production
+  --run-thresholds` keeps the largest threshold losing ≤1%; standalone, save chosen
+  values with `--save-config --save-corr/--save-adc`.
 - Aux/diagnostic: `sweep_chunks(_2d)`, `bench_fit` (GPU timing/peak-mem probes).
 
 ## Production config format

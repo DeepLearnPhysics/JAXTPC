@@ -109,7 +109,8 @@ OSError: Unable to synchronously open object (can't read data: filter returned f
 The repo uses an `nbstripout` filter (`.gitattributes: *.ipynb filter=nbstripout`)
 that strips **all cell outputs** on commit, so notebooks in a fresh checkout have
 no rendered figures. This is intentional (keeps diffs clean). To see the plots,
-open the notebook and run it (`Run All`) — every notebook is CI-runnable on
+open the notebook and run it (`Run All`) — every notebook except
+`production/view_production.ipynb` (which reads production output) runs on
 synthetic data, so no external files are needed.
 
 ## CPU vs GPU (JAX device selection)
@@ -122,7 +123,8 @@ environment variable:
 JAX_PLATFORM_NAME=cpu python3 -m pytest tests/ -v -m "not slow"
 
 # Default (GPU) production run:
-python3 production/run_batch.py --data step.h5 --merge-output run0 --events 100
+python3 production/run_batch.py --data step.h5 --merge-output run0 --events 100 \
+    --production-config config/production_cubic_wireplane_config.yaml
 ```
 
 - **Running on CPU unexpectedly / very slow?** JAX fell back to CPU — check your

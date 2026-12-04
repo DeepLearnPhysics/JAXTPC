@@ -2,15 +2,14 @@
 One-shot production setup: scan data, benchmark sim, save config.
 
 Steps:
-  1. Combined data scan (one pass) → total_pad, maxg, max_keys
-  2. (optional) Probe max_buckets for bucketed accumulation
-  3. Find optimal response_chunk and hits_chunk (sim benchmark)
-  4. Benchmark time(maxg) → fit linear cost model → compute maxg_medium
-  5. (optional) Threshold analysis
-  6. Save everything to a production config YAML
+  1. Combined data scan (one pass) → total_pad, maxg, box dims, max_keys
+  2. Find optimal response_chunk and hits_chunk (sim benchmark)
+  3. Benchmark time(maxg) → compute maxg_medium (cost-optimal tiered split)
+  4. (optional, --run-thresholds) Threshold analysis
+then save everything to a production config YAML (max_buckets is fixed at 1000).
 
 Accepts multiple --data files or a directory. Step 1 scans everything;
-steps 3-4 use a single event for benchmarking.
+steps 2-3 benchmark on the first file.
 
 Usage:
     python3 -m profiler.setup_production --data step.h5 --config config.yaml

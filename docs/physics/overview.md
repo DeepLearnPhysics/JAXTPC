@@ -14,7 +14,7 @@ duplicate it.
 
 !!! note "Units up front"
     Wire and pixel readout use **different unit conventions** at the hits stage
-    (wire is in ENC electrons, pixel is in ADC). For anything unit-related,
+    (wire is in ENC electrons, pixel is in electron/µs). For anything unit-related,
     always defer to [units](units.md) — it is the canonical source.
 
 ## The chain

@@ -12,7 +12,7 @@ pip install -e .
 
 This installs the runtime dependencies (JAX, NumPy, SciPy, Matplotlib, h5py,
 hdf5plugin, PyYAML, Pillow) and registers the CLIs (`jaxtpc-batch`,
-`jaxtpc-setup-production`, `jaxtpc-make-labl`, `jaxtpc-viewer`,
+`jaxtpc-setup-production`, `jaxtpc-viewer`,
 `jaxtpc-export-gif`).
 
 ## GPU (JAX with CUDA)

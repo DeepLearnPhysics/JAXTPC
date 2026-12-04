@@ -161,8 +161,9 @@ at simulator construction).
 
 ### `threshold_analysis` — output thresholds (GPU)
 One sim, then post-process sweeps → `hits_threshold` (hits charge loss) and
-`threshold_adc` (sparse signal loss). Keeps the largest threshold that loses
-≤1%.
+`threshold_adc` (sparse signal loss). `setup_production --run-thresholds` keeps
+the largest threshold that loses ≤1%; standalone, save chosen values with
+`--save-config --save-corr/--save-adc`.
 
 Auxiliary probes: `sweep_chunks`/`sweep_chunks_2d`, `bench_fit` (GPU
 timing/peak-memory).
