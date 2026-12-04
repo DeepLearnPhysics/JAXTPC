@@ -33,7 +33,7 @@ def _write_map(path, detector, dt_us, v_map):
         (x0, x1), (y0, y1), (z0, z1) = v['geometry']['ranges']
         dd = v['geometry']['drift_direction']
         shape = (9, 5, 5)
-        ef = np.zeros(shape + (3,), np.float32); ef[..., 0] = -dd * E0     # local frame: +E0 along x_local
+        ef = np.zeros(shape + (3,), np.float32); ef[..., 0] = -dd * E0     # global frame: E points away from the anode
         corr = np.zeros(shape + (3,), np.float32); corr[..., 0] = dt_us
         sp = np.array([(x1 - x0) / (shape[0] - 1), (y1 - y0) / (shape[1] - 1), (z1 - z0) / (shape[2] - 1)])
         vols.append(dict(efield_map=ef, drift_correction_map=corr, origin_cm=np.array([x0, y0, z0]),

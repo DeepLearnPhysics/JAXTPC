@@ -576,12 +576,13 @@ class SimParams(NamedTuple):
     diffusion_long_cm2_us: jnp.ndarray    # Longitudinal diffusion coefficient
     recomb_params: Any              # ModifiedBoxParams, EMBParams or BirksParams
     response_models: Any            # dict {(vol_idx, plane_type): eqx.Module} or None
-    sce_models: Any                 # tuple of per-volume models, or None
+    sce_models: Any                 # reserved, NOT read by the simulator (SCE maps are fixed at construction)
 
 
 class SCEOutputs(NamedTuple):
     """Raw outputs from SCE correction map query."""
-    efield_correction: jnp.ndarray  # (N, 3) dimensionless, E_local / |E_nominal|
+    efield_correction: jnp.ndarray  # (N, 3) dimensionless, E_local / |E_nominal|, GLOBAL axis orientation
+                                    # (the frame of the deposit theta/phi); only |.| and |track . E| are used
     drift_time_corr_us: jnp.ndarray  # (N,) drift time correction in μs (delta_t = t_drift - t_nominal)
     drift_yz_corr_cm: jnp.ndarray    # (N, 2) transverse displacement [dy, dz] in cm
 
@@ -672,8 +673,10 @@ def create_sim_params(detector_config, recombination_model='modified_box',
         'modified_box', 'emb', 'birks' or 'passthrough'.
     response_models : dict or None
         {(vol_idx, plane_type): eqx.Module} for NN response, or None for DKernel.
-    sce_models : tuple or None
-        Per-volume tuple of SCE models, or None for HDF5/nominal.
+    sce_models : any
+        Reserved; not read by the simulator. SCE maps come from the HDF5 file
+        given at construction (``include_electric_dist``/``electric_dist_path``)
+        and are not differentiable parameters.
     """
     from tools.geometry import get_drift_velocity
     velocity_cm_us = get_drift_velocity(detector_config)

@@ -17,7 +17,10 @@ Main components
   querying a 3D vector field at arbitrary deposit positions.
 - ``create_single_interpolation_fn`` : Builds a JIT-compatible interpolation
   function for one volume's SCE map.
-- ``load_sce_per_volume`` : Loads per-volume SCE maps from HDF5.
+- ``load_sce_maps_local`` / ``stack_sce_maps`` : Load one map per detector
+  volume from HDF5, convert each to its volume's local frame, and stack them
+  (``SCEMaps``) so the simulator's volume scan gives every volume its own map.
+- ``load_sce_per_volume`` : Same loading, returned as per-volume closures.
 
 Data layout
 -----------
@@ -31,12 +34,22 @@ Drift corrections : (Nx, Ny, Nz, 3) float32, channels [Δt (μs), Δy (cm), Δz 
   Save v_map with the map ('drift_velocity_cm_us', tools.utils.save_sce_data).
 Grid metadata : origin_cm (3,), spacing_cm (3,)
 
-Each map covers a single volume (e.g., volume 0: x ∈ [-L, 0], volume 1: x ∈ [0, +L]).
-For JIT usage, maps are transposed to (3, Nx, Ny, Nz) channel-first layout
-and passed to ``interpolate_map_3d``.
+Each map covers a single volume (e.g., volume 0: x ∈ [-L, 0], volume 1: x ∈ [0, +L]),
+in global coordinates; its grid need not start at the anode (the local origin is
+taken from the grid edge). The file must hold exactly one ``volume_<i>`` group per
+detector volume. For JIT usage, maps are transposed to (3, Nx, Ny, Nz)
+channel-first layout and passed to ``interpolate_map_3d``.
+
+Frames: in the volume-local frame x_local = drift_direction * (x_anode - x_global),
+so the x axis is reversed for drift_direction = +1. The loader re-indexes the grid
+accordingly but keeps the E-field vector in GLOBAL components, the frame of the
+deposits' theta/phi, which recombination compares it with.
 """
 
 import os
+import warnings
+from typing import Any, NamedTuple
+
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -219,21 +232,55 @@ def drift_time_correction(delta_t_map_us, map_velocity_cm_us, velocity_cm_us):
     return delta_t_map_us * (map_velocity_cm_us / velocity_cm_us)
 
 
-def check_delta_t_map(corr_local, spacing_cm, map_velocity_cm_us=None):
-    """Raise if channel 0 of a local-frame correction map (x = 0 at the anode) looks like an
-    ABSOLUTE drift time instead of Δt: an absolute time grows as x / v (>= ~3 μs/cm in LAr),
-    a space-charge Δt is a small fraction of that."""
-    t = np.asarray(corr_local[..., 0], dtype=np.float64).mean(axis=(1, 2))
-    if len(t) < 2:
-        return
-    x = np.arange(len(t)) * float(spacing_cm[0])
-    slope = np.polyfit(x, t, 1)[0]
-    v_ref = map_velocity_cm_us if map_velocity_cm_us else 0.3     # 0.3 cm/μs: above any LAr drift velocity
-    if slope > 0.5 / v_ref:
+# Plausible LAr drift velocities (cm/us): ~0.05 at 100 V/cm to ~0.25 at 1 kV/cm. Outside this band the value
+# is almost surely in the wrong unit (the YAML velocity is mm/us; 1.6 mm/us = 0.16 cm/us).
+V_MAP_RANGE_CM_US = (0.02, 0.5)
+
+
+def check_delta_t_map(corr_local, spacing_cm, map_velocity_cm_us=None, x0_cm=0.0):
+    """Raise if a local-frame correction map is not a plausible SCE map.
+
+    ``corr_local`` is (Nx, Ny, Nz, 3) with x along the drift; grid index i sits at
+    x_local = ``x0_cm`` + i * spacing (distance from the anode). Checks:
+
+    - every value is finite (a NaN would silently propagate into every drift time);
+    - ``map_velocity_cm_us``, if given, is a plausible LAr drift velocity in cm/us;
+    - channel 0 does not grow like x / v along the drift (an ABSOLUTE drift time,
+      >= ~3 us/cm in LAr, instead of the delta t of ``compute_drift_corrections``);
+    - |delta t| stays below half the longest nominal drift time on the grid (a
+      space-charge delta t is a small fraction of it; an absolute time, or a time
+      in ns, is not).
+    """
+    corr = np.asarray(corr_local, dtype=np.float64)
+    if not np.all(np.isfinite(corr)):
+        raise ValueError(f'SCE drift-correction map has {int(np.sum(~np.isfinite(corr)))} non-finite values')
+    if map_velocity_cm_us is not None:
+        v = float(map_velocity_cm_us)
+        lo, hi = V_MAP_RANGE_CM_US
+        if not (np.isfinite(v) and lo <= v <= hi):
+            raise ValueError(
+                f'SCE map drift_velocity_cm_us = {v!r} is outside [{lo}, {hi}] cm/us: wrong unit? '
+                f'(1.6 mm/us = 0.16 cm/us)')
+    v_ref = float(map_velocity_cm_us) if map_velocity_cm_us else 0.3     # 0.3 cm/us: above any LAr drift velocity
+    t = corr[..., 0].mean(axis=(1, 2))
+    nx = len(t)
+    x = float(x0_cm) + np.arange(nx) * float(spacing_cm[0])
+    if nx >= 2:
+        slope = np.polyfit(x, t, 1)[0]
+        if slope > 0.5 / v_ref:
+            raise ValueError(
+                f'SCE drift-correction channel 0 grows by {slope:.2f} us/cm along the drift: it looks like an '
+                f'absolute drift time, but channel 0 must be the delta t (actual minus nominal x / v_map) of '
+                f'compute_drift_corrections. Convert the map: delta_t = t_abs - x / v_map.')
+    # Slowest plausible velocity for the bound, so a slow map is never refused.
+    v_slow = float(map_velocity_cm_us) if map_velocity_cm_us else V_MAP_RANGE_CM_US[0]
+    t_max = np.max(np.abs(x)) / v_slow if nx >= 2 else np.inf
+    dt_max = float(np.max(np.abs(corr[..., 0])))
+    if dt_max > 0.5 * t_max:
         raise ValueError(
-            f'SCE drift-correction channel 0 grows by {slope:.2f} us/cm along the drift: it looks like an '
-            f'absolute drift time, but channel 0 must be the delta t (actual minus nominal x / v_map) of '
-            f'compute_drift_corrections. Convert the map: delta_t = t_abs - x / v_map.')
+            f'SCE drift-correction channel 0 reaches |delta t| = {dt_max:.3g} us, more than half the longest '
+            f'nominal drift time on the grid ({t_max:.3g} us): channel 0 must be the delta t in us of '
+            f'compute_drift_corrections, not an absolute time or a time in other units.')
 
 
 def compute_drift_corrections(
@@ -244,6 +291,7 @@ def compute_drift_corrections(
     nominal_field_Vcm,
     drift_velocity_cm_us,
     dt_us=1.0,
+    drift_direction=None,
 ):
     """
     Compute drift corrections for a single TPC side by integrating
@@ -261,14 +309,20 @@ def compute_drift_corrections(
     spacing_cm : np.ndarray, shape (3,)
         Grid spacing per axis.
     anode_x_cm : float
-        x-position of the anode for this side (negative for east,
-        positive for west).
+        x-position of the anode for this side (global frame).
     nominal_field_Vcm : float
         Nominal field magnitude (V/cm).
     drift_velocity_cm_us : float
         Nominal drift velocity (cm/μs).
     dt_us : float, optional
         Integration time step (μs).  Default 1.0.
+    drift_direction : {+1, -1}, optional
+        The volume's ``drift_direction`` (+1: electrons drift toward +x, anode
+        at x_max; -1: toward -x, anode at x_min). Pass it explicitly: the sign
+        of ``anode_x_cm`` says nothing about the drift direction (e.g. DUNE
+        ND-LAr modules off the x = 0 plane). If None, it is inferred from
+        which half of the map's x extent holds the anode, which is correct
+        whenever the grid lies on the drift side of the anode.
 
     Returns
     -------
@@ -304,20 +358,29 @@ def compute_drift_corrections(
     starts = np.stack([GX.ravel(), GY.ravel(), GZ.ravel()], axis=-1)  # (N, 3)
     N = starts.shape[0]
 
-    nominal_dist = np.abs(starts[:, 0] - anode_x_cm)
+    if drift_direction is None:
+        x_center = 0.5 * (gx[0] + gx[-1])
+        drift_direction = 1 if anode_x_cm > x_center else -1
+    if drift_direction not in (1, -1):
+        raise ValueError(f'drift_direction must be +1 or -1, got {drift_direction!r}')
+
+    # Signed distance to the anode along the drift: >= 0 on the drift side.
+    nominal_dist = drift_direction * (anode_x_cm - starts[:, 0])
+    behind = nominal_dist < -1e-6          # grid points past the anode: no drift, zero correction
+    nominal_dist = np.maximum(nominal_dist, 0.0)
     nominal_time = np.where(v_nom > 0, nominal_dist / v_nom, 0.0)
 
     # Integration state
     pos = starts.copy()
     total_time = np.zeros(N, dtype=np.float64)
-    active = nominal_dist > 1e-6  # skip points at the anode
+    active = (nominal_dist > 1e-6) & ~behind  # skip points at (or past) the anode
 
     max_drift = np.max(nominal_dist) if np.any(active) else 0.0
     max_steps = int(3.0 * max_drift / (v_nom * dt_us)) + 10
 
-    # East side: electrons drift in -x, done when pos_x <= anode_x
-    # West side: electrons drift in +x, done when pos_x >= anode_x
-    drift_negative = anode_x_cm <= 0
+    # drift_direction -1: electrons drift in -x, done when pos_x <= anode_x
+    # drift_direction +1: electrons drift in +x, done when pos_x >= anode_x
+    drift_negative = drift_direction == -1
 
     for _ in range(max_steps):
         if not np.any(active):
@@ -380,71 +443,183 @@ _DEFAULT_SCE_PATH = os.path.join(
 )
 
 
-def load_sce_per_volume(h5_path=_DEFAULT_SCE_PATH, volumes=None):
+class SCEMaps(NamedTuple):
+    """Per-volume SCE maps in volume-local coordinates, stacked along a leading volume axis.
+
+    Passed to the simulator's JIT functions as an argument and sliced by the volume
+    scan/vmap, so every volume uses its own map. Grids are edge-padded to a common
+    (Nx, Ny, Nz); with ``mode='nearest'`` interpolation the padding returns the same
+    values as the unpadded map.
     """
-    Load per-volume SCE maps and build JIT-compatible interpolation functions.
+    efield: Any          # (V, 3, Nx, Ny, Nz) E-field [Ex, Ey, Ez] in V/cm, GLOBAL axis orientation
+    corr: Any            # (V, 3, Nx, Ny, Nz) [delta t (us), delta y (cm), delta z (cm)]
+    origin_cm: Any       # (V, 3) local-frame coordinates of grid index [0, 0, 0]
+    spacing_cm: Any      # (V, 3)
+    velocity_cm_us: Any  # (V,) drift velocity each map's delta t was computed at
 
-    Maps are converted to volume-local coordinates if ``volumes`` is provided:
-    x_local = drift_dir * (x_anode - x_global), yz centered on volume.
-    The returned functions then accept local-frame positions directly.
 
-    Parameters
-    ----------
-    h5_path : str
-        Path to HDF5 with volume_0, volume_1, ... groups.
-    volumes : tuple of VolumeGeometry, optional
-        Per-volume geometry for local-frame conversion. If None, maps are
-        returned in their original (global) coordinate system.
+def _warn_coverage(i, vol, origin_local, spacing, shape):
+    """Warn when a map does not cover its volume (queries outside clamp to the edge value)."""
+    tol = 1e-3
+    hi = origin_local + spacing * (np.array(shape[:3]) - 1)
+    need_lo = np.array([0.0, vol.ranges_cm[1][0] - vol.yz_center_cm[0], vol.ranges_cm[2][0] - vol.yz_center_cm[1]])
+    need_hi = np.array([vol.max_drift_cm, vol.ranges_cm[1][1] - vol.yz_center_cm[0],
+                        vol.ranges_cm[2][1] - vol.yz_center_cm[1]])
+    gaps = [f'{ax}: map [{origin_local[k]:.2f}, {hi[k]:.2f}] vs volume [{need_lo[k]:.2f}, {need_hi[k]:.2f}] cm'
+            for k, ax in enumerate(('x_local', 'y_local', 'z_local'))
+            if origin_local[k] > need_lo[k] + tol or hi[k] < need_hi[k] - tol]
+    if gaps:
+        warnings.warn(f'SCE map volume_{i} does not cover volume {i} '
+                      f'(outside the grid the edge value is used): ' + '; '.join(gaps), stacklevel=3)
 
-    Returns
-    -------
-    list of (efield_fn, corr_fn, map_velocity_cm_us)
-        Per-volume interpolation functions and the map's drift velocity.
-        efield_fn: ``fn(positions_cm) -> (N, 3)`` E-field in V/cm.
-        corr_fn: ``fn(positions_cm) -> (N, 3)`` drift corrections [Δt (μs), Δy (cm), Δz (cm)].
-        map_velocity_cm_us: the velocity Δt was computed at ('drift_velocity_cm_us'), or None
-        if the file does not record it.
+
+def load_sce_maps_local(h5_path, volumes):
+    """Load per-volume SCE maps and convert them to each volume's local frame.
+
+    Local frame (as ``tools.loader``): x_local = drift_direction * (x_anode - x_global),
+    y/z centered on the volume. For ``drift_direction == +1`` the x axis of the grid
+    is reversed so x_local increases along the grid. The grid origin is taken from the
+    map's own edge, so a map need not start at the anode.
+
+    The E-field VECTOR is kept in the global axis orientation (only the grid is
+    re-indexed): it is used only through |E| and |track . E| for recombination, and
+    the track angles (theta, phi) are global. Channel 0 (delta t) is a scalar and
+    channels 1-2 (delta y, delta z) are along unflipped axes, so none change sign.
+
+    Returns a list (one per volume) of dicts with 'efield' and 'corr' (Nx, Ny, Nz, 3),
+    'origin_cm' and 'spacing_cm' (3,) local, and 'drift_velocity_cm_us' (or None).
     """
     from tools.utils import load_sce_data
 
     vol_data_list = load_sce_data(h5_path)
+    if len(vol_data_list) != len(volumes):
+        raise ValueError(f'SCE map file {h5_path} has {len(vol_data_list)} volume groups, '
+                         f'the detector has {len(volumes)} volumes: one map per volume is required')
 
+    out = []
+    for i, (vol_data, vol) in enumerate(zip(vol_data_list, volumes)):
+        efield = np.array(vol_data['efield_map'], dtype=np.float32)       # (Nx, Ny, Nz, 3)
+        corr = np.array(vol_data['drift_correction_map'], dtype=np.float32)
+        origin = np.array(vol_data['origin_cm'], dtype=np.float64)
+        spacing = np.array(vol_data['spacing_cm'], dtype=np.float64)
+        if efield.shape != corr.shape or efield.ndim != 4 or efield.shape[-1] != 3:
+            raise ValueError(f'SCE map volume_{i}: efield {efield.shape} and correction {corr.shape} '
+                             f'must both be (Nx, Ny, Nz, 3)')
+        if not np.all(spacing > 0):
+            raise ValueError(f'SCE map volume_{i}: spacing_cm must be positive, got {spacing}')
+        if not np.all(np.isfinite(efield)):
+            raise ValueError(f'SCE map volume_{i}: E-field map has non-finite values')
+        nx = efield.shape[0]
+        dd = vol.drift_direction
+
+        # Global x of the grid edge that becomes local index 0.
+        if dd == 1:
+            efield = efield[::-1].copy()
+            corr = corr[::-1].copy()
+            x_edge = origin[0] + (nx - 1) * spacing[0]
+        else:
+            x_edge = origin[0]
+        origin_local = np.array([dd * (vol.x_anode_cm - x_edge),
+                                 origin[1] - vol.yz_center_cm[0],
+                                 origin[2] - vol.yz_center_cm[1]], dtype=np.float64)
+        _warn_coverage(i, vol, origin_local, spacing, efield.shape)
+        v_map = vol_data.get('drift_velocity_cm_us')
+        try:
+            check_delta_t_map(corr, spacing, v_map, x0_cm=origin_local[0])
+        except ValueError as e:
+            raise ValueError(f'SCE map volume_{i}: {e}') from None
+        out.append(dict(efield=efield, corr=corr, origin_cm=origin_local, spacing_cm=spacing,
+                        drift_velocity_cm_us=v_map))
+    return out
+
+
+def stack_sce_maps(local_maps, default_velocity_cm_us):
+    """Stack ``load_sce_maps_local`` output into one ``SCEMaps`` (edge-padded to a common grid).
+
+    A map without 'drift_velocity_cm_us' is taken to have been computed at
+    ``default_velocity_cm_us``.
+    """
+    shape = tuple(int(max(m['efield'].shape[k] for m in local_maps)) for k in range(3))
+
+    def _pad(a):
+        pads = [(0, shape[k] - a.shape[k]) for k in range(3)] + [(0, 0)]
+        return np.moveaxis(np.pad(a, pads, mode='edge'), -1, 0)          # (3, Nx, Ny, Nz)
+
+    v = [m['drift_velocity_cm_us'] if m['drift_velocity_cm_us'] is not None else default_velocity_cm_us
+         for m in local_maps]
+    return SCEMaps(
+        efield=jnp.asarray(np.stack([_pad(m['efield']) for m in local_maps]), dtype=jnp.float32),
+        corr=jnp.asarray(np.stack([_pad(m['corr']) for m in local_maps]), dtype=jnp.float32),
+        origin_cm=jnp.asarray(np.stack([m['origin_cm'] for m in local_maps]), dtype=jnp.float32),
+        spacing_cm=jnp.asarray(np.stack([m['spacing_cm'] for m in local_maps]), dtype=jnp.float32),
+        velocity_cm_us=jnp.asarray(np.array(v, dtype=np.float32)),
+    )
+
+
+def make_sce_fn(vol_sce, nominal_field_Vcm):
+    """One volume's SCE closure ``(positions_cm, velocity_cm_us) -> SCEOutputs``.
+
+    ``vol_sce`` is one volume's slice of ``SCEMaps`` (efield/corr (3, Nx, Ny, Nz),
+    origin/spacing (3,), velocity scalar), as the simulator's volume scan hands it
+    over, or None for the nominal closure (uniform field, no corrections).
+    Positions are volume-local (cm).
+    """
+    from tools.config import SCEOutputs
+
+    if vol_sce is None:
+        def _nominal(positions_cm, velocity_cm_us):
+            n = positions_cm.shape[0]
+            return SCEOutputs(
+                efield_correction=jnp.broadcast_to(jnp.array([1.0, 0.0, 0.0]), (n, 3)),
+                drift_time_corr_us=jnp.zeros(n),
+                drift_yz_corr_cm=jnp.zeros((n, 2)))
+        return _nominal
+
+    def _sce(positions_cm, velocity_cm_us):
+        E = interpolate_map_3d(positions_cm, vol_sce.efield, vol_sce.origin_cm, vol_sce.spacing_cm)
+        corr = interpolate_map_3d(positions_cm, vol_sce.corr, vol_sce.origin_cm, vol_sce.spacing_cm)
+        # Channel 0 = delta t (actual minus nominal drift time) at the map's velocity.
+        # The runtime velocity scales the electron mobility uniformly:
+        # t = x / v + delta_t vm / v = (x + vm delta_t) / v.
+        return SCEOutputs(
+            efield_correction=E / nominal_field_Vcm,
+            drift_time_corr_us=drift_time_correction(corr[:, 0], vol_sce.velocity_cm_us, velocity_cm_us),
+            drift_yz_corr_cm=corr[:, 1:3])
+    return _sce
+
+
+def load_sce_per_volume(h5_path=_DEFAULT_SCE_PATH, volumes=None):
+    """
+    Load per-volume SCE maps and build JIT-compatible interpolation functions.
+
+    With ``volumes``, maps are converted to volume-local coordinates
+    (``load_sce_maps_local``) and the returned functions take local-frame
+    positions; the E-field vector stays in the global axis orientation. Without
+    ``volumes``, maps are returned in their original (global) coordinates.
+
+    The simulator does not use this; it stacks the maps (``stack_sce_maps``) and
+    passes them through the volume scan.
+
+    Returns
+    -------
+    list of (efield_fn, corr_fn, map_velocity_cm_us)
+        efield_fn: ``fn(positions_cm) -> (N, 3)`` E-field in V/cm.
+        corr_fn: ``fn(positions_cm) -> (N, 3)`` drift corrections [Δt (μs), Δy (cm), Δz (cm)].
+        map_velocity_cm_us: the velocity Δt was computed at, or None if not recorded.
+    """
+    if volumes is not None:
+        maps = load_sce_maps_local(h5_path, volumes)
+    else:
+        from tools.utils import load_sce_data
+        maps = [dict(efield=np.asarray(d['efield_map']), corr=np.asarray(d['drift_correction_map']),
+                     origin_cm=np.asarray(d['origin_cm']), spacing_cm=np.asarray(d['spacing_cm']),
+                     drift_velocity_cm_us=d.get('drift_velocity_cm_us'))
+                for d in load_sce_data(h5_path)]
     results = []
-    for i, vol_data in enumerate(vol_data_list):
-        efield = np.array(vol_data['efield_map'])           # (Nx, Ny, Nz, 3)
-        corr = np.array(vol_data['drift_correction_map'])
-        origin = np.array(vol_data['origin_cm'], dtype=np.float32)
-        spacing = np.array(vol_data['spacing_cm'], dtype=np.float32)
-
-        # Convert to local coordinates if volume geometry provided
-        if volumes is not None and i < len(volumes):
-            vol = volumes[i]
-            dd = vol.drift_direction
-
-            if dd == 1:
-                # Flip x-axis grid to local frame (anode at x_max → x_local=0)
-                efield = efield[::-1, :, :, :].copy()
-                corr = corr[::-1, :, :, :].copy()
-
-            # E-field is a true vector — flip x-component when axis reverses
-            efield[:, :, :, 0] *= -dd
-            # corr[:, :, :, 0] is delta_t (scalar time correction) — no sign flip.
-            # corr[:, :, :, 1:3] are spatial displacements (dy, dz) — y,z axes
-            # are not flipped in local frame, so no sign change needed.
-
-            # Origin in local frame: x starts at 0, yz centered
-            origin = np.array([
-                0.0,
-                origin[1] - vol.yz_center_cm[0],
-                origin[2] - vol.yz_center_cm[1]], dtype=np.float32)
-            check_delta_t_map(corr, spacing, vol_data.get('drift_velocity_cm_us'))
-
-        efield_jnp = jnp.moveaxis(jnp.array(efield), -1, 0)
-        corr_jnp = jnp.moveaxis(jnp.array(corr), -1, 0)
-        origin_jnp = jnp.array(origin, dtype=jnp.float32)
-
-        efield_fn = create_single_interpolation_fn(efield_jnp, origin_jnp, spacing)
-        corr_fn = create_single_interpolation_fn(corr_jnp, origin_jnp, spacing)
-        results.append((efield_fn, corr_fn, vol_data.get('drift_velocity_cm_us')))
-
+    for m in maps:
+        origin = jnp.asarray(m['origin_cm'], dtype=jnp.float32)
+        spacing = jnp.asarray(m['spacing_cm'], dtype=jnp.float32)
+        efield_fn = create_single_interpolation_fn(jnp.moveaxis(jnp.asarray(m['efield']), -1, 0), origin, spacing)
+        corr_fn = create_single_interpolation_fn(jnp.moveaxis(jnp.asarray(m['corr']), -1, 0), origin, spacing)
+        results.append((efield_fn, corr_fn, m['drift_velocity_cm_us']))
     return results

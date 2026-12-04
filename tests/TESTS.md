@@ -159,6 +159,8 @@ The modules above are documented test-by-test; the remaining suites are listed h
 |--------|-------|-------|
 | test_deposit_data.py | 21 | `DepositData`/`VolumeDeposits` construction, volume splitting, padding, group/track lookups |
 | test_efield_distortions.py | 40 | Space charge effects (`tools/efield_distortions.py`): SCE maps, trilinear interpolation, E-field + spatial displacement |
+| test_sce_multivolume.py | 28 | SCE on multi-volume detectors: each volume gets its own map through the volume scan/vmap (unit level and through `process_event_light`), map grids offset from the anode for drift_direction ±1, coverage warning, map/volume count mismatch, producer `compute_drift_corrections` with explicit drift_direction (anode sign opposite to the old inference), drift_direction = +1 producer → HDF5 → loader → simulator round trip vs the analytic drift time of a linear field, field vs track angle in one frame, `check_delta_t_map` (NaN, velocity unit, \|Δt\| bound, absolute time on an offset grid) |
+| test_sce_velocity_slow.py | 1 | SCE Δt rescaled to the runtime drift velocity through `process_event` (marked `slow`) |
 | test_electronics.py | 21 | RC⊗RC electronics shaping (`tools/electronics.py`) and ADC digitization |
 | test_output.py | 8 | Output format conversion (`tools/output.py`): dense ↔ sparse ↔ bucketed, threshold application |
 | test_pipeline.py | 20 | Production path (`process_event`) on a compact detector: output layout, track-hit charge per track = attenuated charge, `qs_fractions`, velocity response, default SimParams, compile-cache counts, mirror symmetry of the volumes, dense == bucketed; plus hand-placed deposits on the full detector |
