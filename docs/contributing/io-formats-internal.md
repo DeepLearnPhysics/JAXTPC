@@ -28,7 +28,10 @@ Each volume is stored under `volume_{i}/` with `efield_map` and
 `drift_correction_map` (both `(Nx, Ny, Nz, 3)` float32), plus `origin_cm` and
 `spacing_cm` (global coordinates, cm), and optionally the attribute
 `drift_velocity_cm_us`. Optional `metadata` is written as file-level attributes.
-The simulator requires exactly one `volume_{i}` group per detector volume.
+The simulator requires exactly one `volume_{i}` group per detector volume; a group
+may instead carry only `map_index = j` to reuse volume `j`'s map. Alternatively
+`save_sce_data(path, shared={...})` writes a single `shared` group in the
+volume-local frame used by every volume (`load_sce_file` reads both forms).
 
 `save_sce_data` / `load_sce_data` are used by the test suite
 (`tests/test_efield_distortions.py`) and are the intended interchange format for

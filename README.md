@@ -166,7 +166,7 @@ signals = simulator.forward_segments(params, positions_mm, de, dx=5.0)
 - **Electronics response**: RC-RC convolution via sparse FFT
 - **Intrinsic noise**: Wire-length-dependent noise model (MicroBooNE)
 - **ADC digitization**: Configurable bit depth, pedestal, gain
-- **Space charge effects**: One SCE map per volume (user-supplied HDF5, none ships), converted to the local frame and scanned with the volumes
+- **Space charge effects**: Per-volume or shared SCE maps (user-supplied HDF5, none ships), local frame, each distinct map kept once in `SimParams.sce_models`
 - **Track correspondence**: Group-based 3D-to-2D mapping with Q_s disaggregation fractions
 - **Differentiable path**: `jax.remat` + scan for gradients through all physics parameters
 - **Threaded production**: Overlapped GPU simulation with CPU save workers
