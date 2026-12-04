@@ -39,6 +39,15 @@ def test_stage1_stage2_bake(tmp_path):
         S = f['sens']['S']                                   # Gram matrix: PSD by construction; refinement never raises S_jj
         assert np.all(np.isfinite(S)) and np.linalg.eigvalsh(S)[0] >= -1e-9 * np.abs(S).max()
         assert np.all(np.asarray(f['sens']['refine']) <= 1 + 1e-9)
+        # profiling theta can only remove information: 0 <= S_jj <= Hpp_jj (the unprofiled tangents' own)
+        assert np.all(np.diag(S) >= 0) and np.all(np.diag(S) <= np.diag(f['sens']['Hpp']) * (1 + 1e-6))
+    # --resume: the muons of an earlier output are kept, not refitted
+    out1r = os.path.join(tmp, 'resumed.npy')
+    logr = _run(['run_stage1.py', '--muons', '2', '--truth', truth, '--nseg', '648', '--group', '12', '--node-cm', '10',
+                 '--coarse-cm', '', '--iters', '4', '--iters-final', '4', '--resume', out1, '--out', out1r], tmp)
+    Rr = np.load(out1r, allow_pickle=True).item()
+    assert sorted(Rr) == [0, 1] and '2 muons kept' in logr and ' it 0: chi2' not in logr, logr[-2000:]
+    assert all(np.array_equal(Rr[i]['fit']['theta'], R[i]['fit']['theta']) for i in R)
     out2, bake = os.path.join(tmp, 's2.npz'), os.path.join(tmp, 'map.npz')
     log2 = _run(['run_stage2.py', '--inputs', os.path.join(tmp, 's1_*.npy'), '--truth', truth, '--pot-deg', '3',
                  '--iters', '3', '--save', out2, '--bake', bake, '--bake-h', '20'], tmp)

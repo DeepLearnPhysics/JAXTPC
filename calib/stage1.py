@@ -362,20 +362,13 @@ class Stage1:
         S0, T = tang(th, data)
         S0 = [np.asarray(s, np.float64) for s in S0]; T = [np.asarray(t, np.float64) for t in T]
         KT = [np.stack([self.noise.apply_K(t[j], pl) for j in range(G)]) for pl, t in enumerate(T)]
-        Hpp = sum(np.einsum('jwt,kwt->jk', t, k) for t, k in zip(T, KT))
-        g = sum(np.einsum('jwt,wt->j', k, s - np.asarray(o, np.float64)) for k, s, o in zip(KT, S0, obs))
+        Hpp = sum(np.einsum('jwt,kwt->jk', t, k) for t, k in zip(T, KT))   # unprofiled (an upper bound on S; tests)
         Hsp = np.asarray(cross(th, data, tuple(jnp.asarray(k, jnp.float32) for k in KT)), np.float64)[:, :P].T
         b = np.zeros((P + 1, G)); b[:P] = Hsp
         H = 0.5 * (f['H'] + f['H'].T)
         dth = -np.linalg.solve(H, b)
-        # profiled gradient: the fit stops at a finite Newton decrement, and phi couples to theta (velocity: the whole
-        # curve), so g is taken at the quadratic model's stationary theta: g + dth' g_theta (image + charge prior)
         KO = tuple(jnp.asarray(self.noise.apply_K(np.asarray(o, np.float64), pl), jnp.float32) for pl, o in enumerate(obs))
-        Gi, gi, _, _ = self._ne(th, data, KO)
-        Gi, gi = np.asarray(Gi, np.float64)[:P, :P], np.asarray(gi, np.float64)[:P]
-        iq = slice(6 + 2 * f['NN'], P); w = np.sqrt(np.clip(np.diag(H)[iq] - np.diag(Gi)[iq], 0, None))   # 1 / prior sd
-        r = (f['theta'][iq] - f['m']) * w
-        gt = np.zeros(P + 1); gt[:P] = gi; gt[iq] += w * r; gt[-1] = -(w * r).sum()
+        Gi = np.asarray(self._ne(th, data, KO)[0], np.float64)[:P, :P]   # the image-only Gauss-Newton matrix
         # the direct term on phi: the IMAGE's information with theta profiled, without stage 1's charge prior (a
         # regulariser of the summaries: the charge pattern along the track is stage 2's ruler model, so the prior must
         # not inform phi). dth keeps the objective that produced the summaries.
@@ -419,9 +412,7 @@ class Stage1:
             Sjj.append(ip(R, KR)); zq_old, p_old = zq, pd
         S_g = sum(np.einsum('jwt,kwt->jk', r, k) for r, k in zip(R, KR)); S_g = 0.5 * (S_g + S_g.T)
         g_g = sum(np.einsum('jwt,wt->j', k, s - np.asarray(o, np.float64)) for k, s, o in zip(KR, S0, obs))
-        return dict(names=list(names), iv=iv, dth=dth, S=S_g, g=g_g, refine=(np.array(Sjj[1:]) / Sjj[0]).tolist(),
-                    S_prior=Hpp + b.T @ dth, g_prior=g + dth.T @ gt, g_raw=g, Hpp=Hpp,
-                    newton_dec=float(gt @ np.linalg.solve(H, gt)))
+        return dict(names=list(names), iv=iv, dth=dth, S=S_g, g=g_g, refine=(np.array(Sjj[1:]) / Sjj[0]).tolist(), Hpp=Hpp)
 
 
 def summarize(f, LZ):
