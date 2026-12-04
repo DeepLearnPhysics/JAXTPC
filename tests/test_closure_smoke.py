@@ -60,6 +60,25 @@ def test_stage1_stage2_bake(tmp_path):
 
 
 @pytest.mark.slow
+def test_stage1_fit_velocity_frame(tmp_path):
+    """run_stage1 with the fit model at velocity x 1.03 (images at nominal): the start/truth curve in the fit model's
+    apparent frame (x stretched by 1.03), the volume mask widened by 0.03 x the 200 cm drift length; a finite fit that
+    lowers the image chi2 from its start."""
+    tmp = str(tmp_path)
+    truth = os.path.join(tmp, 'truth.npz')
+    _run(['-c', f"from calib.truth import make_field; make_field({truth!r}, h=10.0)"], tmp)
+    out1 = os.path.join(tmp, 's1_0.npy')
+    log1 = _run(['run_stage1.py', '--muons', '1', '--truth', truth, '--nseg', '648', '--group', '12', '--node-cm', '10',
+                 '--coarse-cm', '', '--iters', '4', '--iters-final', '4', '--sens', '', '--fit-scale', 'velocity_cm_us=1.03',
+                 '--out', out1], tmp)
+    assert 'apparent-x stretch of the start/truth curve 1.03' in log1 and 'volume mask margin 11.00 cm' in log1, log1[-2000:]
+    R = np.load(out1, allow_pickle=True).item()
+    assert sorted(R) == [0], log1[-2000:]
+    f = R[0]['fit']
+    assert np.all(np.isfinite(f['theta'])) and f['chi2_img'] < f['chi2_start']
+
+
+@pytest.mark.slow
 def test_stage1_reg_scan(tmp_path):
     """run_stage1 --reg-scan (off by default) on one muon: runs, logs the scan at every node level, finite fit."""
     tmp = str(tmp_path)
