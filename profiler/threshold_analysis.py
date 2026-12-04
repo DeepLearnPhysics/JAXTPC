@@ -4,11 +4,11 @@ Measure charge/signal loss from thresholding at various levels.
 Two independent thresholds:
   1. hits_threshold: selects the hits entries (production.save.select_hits;
      pixel hits are also gated on the sensor cells at --threshold-adc).
-     UNITS DIFFER BY READOUT -- ENC (electrons) for wire, ADC for pixel. The loss
+     UNITS DIFFER BY READOUT -- ENC (electrons) for wire, electron/us for pixel. The loss
      math uses abs() so it is unit-agnostic, but a mixed wire+pixel detector would
      pool incompatible magnitudes (not guarded; current configs are single-readout).
      Charge loss = sum(dropped |charge|) / sum(total |charge|).
-  2. threshold_adc (ADC, both readouts): filters sparse signal output.
+  2. threshold_adc (ADC for wire, electron/us for pixel): filters sparse signal output.
      Signal loss = sum(|dropped signal|) / sum(|total signal|).
 
 Neither requires re-running the simulation -- one sim run (box path), then sweep in

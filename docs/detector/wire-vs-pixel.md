@@ -60,9 +60,10 @@ The defining pixel difference (PLAN §8, row 9): the pixel branch produces **bot
 the sensor signal and the per-group truth decomposition from a single response
 pass**. The wire path derives truth (track-hits) as a separate concern layered
 on the sensor pipeline; the pixel path reads both out of the same accumulation,
-because the readout is a plain 2-D grid with the gain already applied. This makes
-pixel simulation cheaper per event and is why the post-chain stages are absent —
-there is nothing to shape or digitize after the gain-baked response.
+because the readout is a plain 2-D grid and the response already gives the
+stored quantity, the induced current. This makes pixel simulation cheaper per
+event and is why the post-chain stages are absent — no front-end gain, shaping
+or digitization is applied after the response.
 
 !!! note "Pixel bucketed mode exists but is not wired"
     A complete pixel analog of the wire bucketed accumulation exists in the code
