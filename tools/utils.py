@@ -15,8 +15,11 @@ import numpy as np
 # Space Charge Effect (SCE) maps I/O
 # =========================================================================
 
-def _save_side(group, efield_map, drift_correction_map, origin_cm, spacing_cm):
-    """Write one TPC side's SCE data into an HDF5 group."""
+def _save_side(group, efield_map, drift_correction_map, origin_cm, spacing_cm, drift_velocity_cm_us=None):
+    """Write one TPC side's SCE data into an HDF5 group (``drift_velocity_cm_us``: the drift velocity at the nominal
+    field that the map's drift-time corrections were computed with, stored as a group attribute)."""
+    if drift_velocity_cm_us is not None:
+        group.attrs['drift_velocity_cm_us'] = float(drift_velocity_cm_us)
     group.create_dataset('efield_map', data=np.asarray(efield_map, dtype=np.float32))
     group.create_dataset('drift_correction_map',
                          data=np.asarray(drift_correction_map, dtype=np.float32))
@@ -26,12 +29,15 @@ def _save_side(group, efield_map, drift_correction_map, origin_cm, spacing_cm):
 
 def _load_side(group):
     """Read one TPC side's SCE data from an HDF5 group."""
-    return {
+    out = {
         'efield_map': np.array(group['efield_map']),
         'drift_correction_map': np.array(group['drift_correction_map']),
         'origin_cm': np.array(group['origin_cm']),
         'spacing_cm': np.array(group['spacing_cm']),
     }
+    if 'drift_velocity_cm_us' in group.attrs:
+        out['drift_velocity_cm_us'] = float(group.attrs['drift_velocity_cm_us'])
+    return out
 
 
 def save_sce_data(filepath, volume_data, metadata=None):
@@ -44,6 +50,8 @@ def save_sce_data(filepath, volume_data, metadata=None):
         volume_0/drift_correction_map    (Nx, Ny, Nz, 3) float32
         volume_0/origin_cm               (3,) float64
         volume_0/spacing_cm              (3,) float64
+        volume_0.attrs['drift_velocity_cm_us']   (optional) velocity the drift-time
+                                                 corrections were computed with
         volume_1/...
 
     Parameters
@@ -51,7 +59,8 @@ def save_sce_data(filepath, volume_data, metadata=None):
     filepath : str
         Output HDF5 path.
     volume_data : list of dicts
-        Each dict has 'efield_map', 'drift_correction_map', 'origin_cm', 'spacing_cm'.
+        Each dict has 'efield_map', 'drift_correction_map', 'origin_cm', 'spacing_cm',
+        and optionally 'drift_velocity_cm_us'.
     metadata : dict, optional
         Extra key/value pairs stored as file-level HDF5 attributes.
     """
@@ -59,7 +68,8 @@ def save_sce_data(filepath, volume_data, metadata=None):
         for i, vol in enumerate(volume_data):
             _save_side(f.create_group(f'volume_{i}'),
                        vol['efield_map'], vol['drift_correction_map'],
-                       vol['origin_cm'], vol['spacing_cm'])
+                       vol['origin_cm'], vol['spacing_cm'],
+                       vol.get('drift_velocity_cm_us'))
 
         if metadata:
             for k, v in metadata.items():
@@ -79,7 +89,7 @@ def load_sce_data(filepath):
     -------
     list of dict
         Each dict contains 'efield_map', 'drift_correction_map',
-        'origin_cm', 'spacing_cm'.
+        'origin_cm', 'spacing_cm', and 'drift_velocity_cm_us' if it was saved.
     """
     with h5py.File(filepath, 'r') as f:
         keys = sorted((k for k in f.keys() if k.startswith('volume_')),

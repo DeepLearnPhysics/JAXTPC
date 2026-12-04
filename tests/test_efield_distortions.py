@@ -16,6 +16,8 @@ from tools.efield_distortions import (
     compute_drift_corrections,
     interpolate_map_3d,
     create_single_interpolation_fn,
+    drift_time_correction,
+    check_delta_t_map,
 )
 from tools.utils import save_sce_data, load_sce_data
 
@@ -781,3 +783,63 @@ class TestEndToEnd:
                 pos = jnp.array([[50.0, 0.0, 0.0]])
                 E = fn(pos)
                 assert float(E[0, 0]) < 0, "West Ex should be negative"
+
+
+# =========================================================================
+# Drift-time correction at the runtime velocity
+# =========================================================================
+
+class TestDriftTimeVelocity:
+    """Channel 0 is delta t at the map's velocity; the runtime velocity rescales it."""
+
+    V_MAP = 0.11
+
+    @pytest.fixture
+    def east(self, toy_sides):
+        ef, o, sp = toy_sides[0]
+        corr = compute_drift_corrections(ef, o, sp, anode_x_cm=-HALF_X, nominal_field_Vcm=E0,
+                                         drift_velocity_cm_us=self.V_MAP, dt_us=2.0)
+        return corr, o, sp
+
+    def test_map_velocity_reproduces_map_time(self, east):
+        """At v = v_map the corrected drift time is the map's own x / v_map + delta t."""
+        corr, o, sp = east
+        dt = np.asarray(corr[..., 0])
+        np.testing.assert_allclose(np.asarray(drift_time_correction(dt, self.V_MAP, self.V_MAP)), dt, rtol=1e-7)
+
+    def test_runtime_velocity_scales_drift_time(self, east):
+        """A uniform mobility change scales the whole drift time: t(v) = t(v_map) v_map / v."""
+        corr, o, sp = east
+        x = (np.arange(corr.shape[0]) * sp[0])[:, None, None]          # distance to the anode
+        dt = np.asarray(corr[..., 0])
+        t_map = x / self.V_MAP + dt
+        for v in (0.9 * self.V_MAP, 1.2 * self.V_MAP):
+            t_v = x / v + np.asarray(drift_time_correction(dt, self.V_MAP, v))
+            np.testing.assert_allclose(t_v, t_map * self.V_MAP / v, rtol=1e-6, atol=1e-6)
+
+    def test_delta_t_map_accepted(self, east):
+        corr, o, sp = east
+        check_delta_t_map(corr, sp, self.V_MAP)
+        check_delta_t_map(corr, sp)
+
+    def test_absolute_time_map_rejected(self, east):
+        """A map whose channel 0 is the absolute drift time is refused, not silently misread."""
+        corr, o, sp = east
+        x = (np.arange(corr.shape[0]) * sp[0])[:, None, None]
+        absolute = np.array(corr, copy=True)
+        absolute[..., 0] = x / self.V_MAP + corr[..., 0]
+        with pytest.raises(ValueError, match="absolute drift time"):
+            check_delta_t_map(absolute, sp, self.V_MAP)
+        with pytest.raises(ValueError, match="absolute drift time"):
+            check_delta_t_map(absolute, sp)
+
+    def test_velocity_round_trip(self, east, tmp_path):
+        corr, o, sp = east
+        ef = np.zeros_like(corr)
+        path = str(tmp_path / "sce_v.h5")
+        save_sce_data(path, [{"efield_map": ef, "drift_correction_map": corr, "origin_cm": o,
+                              "spacing_cm": sp, "drift_velocity_cm_us": self.V_MAP},
+                             {"efield_map": ef, "drift_correction_map": corr, "origin_cm": o, "spacing_cm": sp}])
+        loaded = load_sce_data(path)
+        assert loaded[0]["drift_velocity_cm_us"] == pytest.approx(self.V_MAP)
+        assert "drift_velocity_cm_us" not in loaded[1]
