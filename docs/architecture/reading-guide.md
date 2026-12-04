@@ -116,8 +116,8 @@ Its job is orchestration, not physics:
 1. **Stack volumes.** `jax.tree.map(lambda *xs: jnp.stack(xs), *deposits.volumes)`
    turns the tuple of per-volume `VolumeDeposits` into leading-axis-stacked
    arrays for `iterate`.
-2. **Call `_calculator_jit(sim_params, stacked_deps, noise_key)`** — the single
-   compiled function. Everything physics happens inside here.
+2. **Call `_calculator_jit(sim_params, stacked_deps, noise_key, sce_maps)`** — the single
+   compiled function (`sce_maps`: the stacked per-volume SCE maps, or None). Everything physics happens inside here.
 3. **Host-side unstack + overflow checks.** Signals and track-hits are unstacked
    into `{(vol, plane): …}` dicts. This is where the capacity **overflow
    `RuntimeError`s** are raised — `max_active_buckets`, `max_keys`, and `maxg`
