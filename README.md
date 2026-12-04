@@ -162,7 +162,7 @@ signals = simulator.forward_segments(params, positions_mm, de, dx=5.0)
 - **Local coordinates**: Deposits transformed to volume-local frame in loader; all volumes geometrically identical for physics
 - **Scan/vmap iteration**: Volumes processed via `lax.scan` (default) or `jax.vmap`; one compiled body for any N
 - **Electron drift**: Diffusion (spatial convolution kernel generation) and lifetime attenuation
-- **Angle-dependent recombination**: Modified Box (ArgoNeuT) and EMB (ICARUS 2024) models
+- **Recombination**: Modified Box (ArgoNeuT), angle-dependent EMB (ICARUS 2024) and Birks models
 - **Electronics response**: RC-RC convolution via sparse FFT
 - **Intrinsic noise**: Wire-length-dependent noise model (MicroBooNE)
 - **ADC digitization**: Configurable bit depth, pedestal, gain
@@ -183,7 +183,7 @@ y_local = y_global - y_center
 z_local = z_global - z_center
 ```
 
-In local frame, all volumes share reference geometry (anode at x=0, drift toward -x, yz centered). The physics uses fixed constants — no per-volume geometry indexing needed in the scan body. Seg files save global positions (inverse transform applied before writing).
+In local frame, all volumes share reference geometry (anode at x=0, drift toward -x, yz centered). The physics uses fixed constants — no per-volume geometry indexing needed in the scan body.
 
 ### Volume Iteration
 
@@ -196,19 +196,21 @@ All volumes are processed by a single `lax.scan` (or `vmap`) body compiled once.
 
 ## Input Data Format
 
-HDF5 files with particle segments from simulation (e.g., Geant4):
-- `position`: (N, 3) — x, y, z in mm
-- `dE`: (N,) — energy deposits in MeV
+edep-sim step files (`tools/loader.py:StepFile`): a `schema` group with
+`role = 'step'` and one `entry_NNNNNN` group per event, rows track by track:
+- `positions`: (N, 3) float32 — x, y, z in mm
+- `t`: (N,) — time in ns
+- `de`: (N,) — energy deposits in MeV
 - `dx`: (N,) — step length in mm
-- `theta`: (N,) — polar angle
-- `phi`: (N,) — azimuthal angle
-- `track_id`: (N,) — particle track IDs
+- `theta`, `phi`: (N,) — step direction angles
+- `p`: (N,) — momentum
+- `track_id`: (N,) — Geant4 track IDs
 
 ## Output
 
 The simulator returns `(response_signals, track_hits_raw, deposits)`:
 
-1. **response_signals**: `{(vol_idx, plane_idx): array}` — wire signals (dense, bucketed, or wire-sparse)
+1. **response_signals**: `{(vol_idx, plane_idx): signal}` — wire: dense, bucketed, or wire-sparse; pixel: sparse cells `{'pixel_y', 'pixel_z', 'time', 'values'}`
 2. **track_hits_raw**: `{(vol_idx, plane_idx): tuple}` — raw group correspondence for track labeling
 3. **deposits**: `DepositData` — input deposits with `charge`, `photons`, `qs_fractions` filled
 
@@ -220,7 +222,7 @@ The simulator returns `(response_signals, track_hits_raw, deposits)`:
 | `sbnd_config.yaml` | 2 | Wire | SBND |
 | `microboone_config.yaml` | 1 | Wire | MicroBooNE |
 | `icarus_config.yaml` | 2 | Wire | ICARUS |
-| `dune_ndlar_config.yaml` | 70 | Wire | DUNE ND-LAr (5x7 module grid) |
+| `dune_ndlar_config.yaml` | 70 | Pixel | DUNE ND-LAr (5x7 module grid) |
 | `dune_fd1_config.yaml` | 4 | Wire | DUNE Far Detector |
 | `cubic_pixel_config.yaml` | 2 | Pixel | Pixel readout (cubic geometry) |
 

@@ -3,7 +3,7 @@
 The production simulator compiles **once** for fixed array shapes, so every
 buffer it allocates has a statically sized capacity that must be large enough for
 the data. Under-size one and the sim fails at runtime — from a hard
-`RuntimeError` to a log-and-reprocess, depending on which capacity overflowed
+`RuntimeError` to a logged skip of the event, depending on which capacity overflowed
 (see [capacities](../concepts/capacities.md) for the canonical overflow
 reference). The `profiler/` tools scan the data and benchmark the sim to size the
 whole set and emit a **production config** YAML that `run_batch --production-config`
@@ -161,8 +161,9 @@ at simulator construction).
 
 ### `threshold_analysis` — output thresholds (GPU)
 One sim, then post-process sweeps → `hits_threshold` (hits charge loss) and
-`threshold_adc` (sparse signal loss). Keeps the largest threshold that loses
-≤1%.
+`threshold_adc` (sparse signal loss). `setup_production --run-thresholds` keeps
+the largest threshold that loses ≤1%; standalone, save chosen values with
+`--save-config --save-corr/--save-adc`.
 
 Auxiliary probes: `sweep_chunks`/`sweep_chunks_2d`, `bench_fit` (GPU
 timing/peak-memory).
@@ -179,7 +180,7 @@ total_pad: 450000
 response_chunk: 28125
 hits_chunk: 28125
 max_keys: 9000000
-maxg: 110000          # group-bucket capacity (p99.95; rare overflow → reprocess)
+maxg: 110000          # group-bucket capacity (p99.95; rare overflow → event logged and skipped)
 maxg_medium: 50000    # tiered routing: medium-tier maxg
 inter_thresh: 1.0     # in-JIT box cell threshold   (ENC wire / e/µs pixel)
 threshold_adc: 2.0    # sparse sensor output cutoff (ADC wire / e/µs pixel)
@@ -199,10 +200,16 @@ cut (and thus a different `max_keys` budget) on wire vs pixel. See
 
 ## Overflow summary
 
+In `run_batch` every one of these `RuntimeError`s (load-time `total_pad`, and `maxg`,
+`max_keys`, `max_buckets` in `process_event`) is caught: the event is written to the
+overflow CSV and skipped, and the run continues. Nothing reprocesses it; to recover
+it, re-run the affected files or tasks with larger capacities (dprod:
+`dprod tasks <stage> --missing`, then `dprod reset-stage <stage> --tasks ...`).
+
 | Capacity | Overflow path |
 |---|---|
 | `total_pad` | **crash** — `RuntimeError` at load |
-| `maxg` | **log & reprocess** — sized at p99.95, rare tail reprocessed at higher `maxg` |
+| `maxg` | **log & skip** — sized at p99.95, so only a rare tail is skipped |
 | `max_keys` | **crash** — hard `RuntimeError` (reported count is correct → tells you the fix) |
 | `max_buckets` | **crash** — bucketed wire mode only |
 | `response_chunk` / `hits_chunk` | **crash at construction** — must divide `total_pad` |

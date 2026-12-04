@@ -59,10 +59,10 @@ JAXTPC/
 │   │   cubic_pixel_config.yaml (pixel readout: same geometry as cubic_wireplane, 1000×1000 pixels/volume)
 │   ├── noise_spectrum.npz     # Empirical noise spectral shape
 ├── notebooks/                 # Themed example notebooks (see notebooks/README.md)
-│   ├── getting_started/       # quickstart + wire_simulation
-│   ├── physics/               # response_kernels (+ planned recombination/diffusion/SCE)
-│   ├── readout/               # pixel_simulation, wire-vs-pixel/units
-│   ├── gradients/ reco/ calibration/   # differentiable, reconstruction, calibration
+│   ├── getting_started/       # 00_quickstart, wire_simulation, custom_detector
+│   ├── physics/               # physics_walkthrough, response_kernels
+│   ├── readout/               # pixel_simulation
+│   ├── gradients/ reco/ calibration/   # optimization, segments_closure, (none yet)
 │   └── production/            # view_production (+ planned batch/profiler)
 ```
 
@@ -89,7 +89,7 @@ The detector is defined as N independent volumes in YAML. Each volume has its ow
 
 Deposits are split by x-position into volumes during loading (`build_deposit_data`), padded to a fixed `total_pad` per volume for stable JIT shapes.
 
-**Local coordinates.** The loader transforms deposits to volume-local frame (`x_local = drift_direction * (x_anode - x_global)` ≥ 0; y/z centered). All volumes share reference geometry in local frame, so the JIT body uses fixed constants — no per-volume geometry indexing inside the scan. Sensor file save applies the inverse transform before writing.
+**Local coordinates.** The loader transforms deposits to volume-local frame (`x_local = drift_direction * (x_anode - x_global)` ≥ 0; y/z centered). All volumes share reference geometry in local frame, so the JIT body uses fixed constants — no per-volume geometry indexing inside the scan.
 
 **Volume iteration.** Controlled by `iterate_mode` at simulator construction: `'scan'` (default, `lax.scan`) or `'vmap'`. One compiled body handles any N volumes.
 
@@ -180,12 +180,14 @@ The wire and pixel paths use *different* unit conventions at the hits stage. Thi
 
 ## Output Formats
 
-Three internal formats, converted via `tools/output.py`:
+Three internal wire formats, converted via `tools/output.py`:
 - **dense**: `(num_wires, num_time_steps)` array per plane
 - **bucketed**: 5-tuple `(buckets, num_active, compact_to_key, B1, B2)` — from bucketed accumulation
 - **wire_sparse**: 3-tuple `(active_signals, wire_indices, n_active)` — from electronics on bucketed
 
-Downstream: `to_dense()` and `to_sparse()` convert any format. Sparse = `{(vol, plane): {'wire', 'time', 'values'}}`.
+Pixel `process_event` output is already sparse: `{(vol, 0): {'pixel_y', 'pixel_z', 'time', 'values'}}`.
+
+Downstream: `to_dense()` and `to_sparse()` convert any format. Sparse = `{(vol, plane): {'wire', 'time', 'values'}}` (pixel: `pixel_y`, `pixel_z` instead of `wire`).
 
 ## Running Simulations
 
@@ -250,10 +252,10 @@ JAX_PLATFORM_NAME=cpu python3 -m pytest tests/ -v -m "not slow"
 JAX_PLATFORM_NAME=cpu python3 -m pytest tests/ -v
 
 # Single test
-JAX_PLATFORM_NAME=cpu python3 -m pytest tests/test_recombination.py::test_mip_survival -v
+JAX_PLATFORM_NAME=cpu python3 -m pytest tests/test_recombination.py::TestComputeQuantaModifiedBox::test_mip_survival_fraction -v
 ```
 
-All tests run CPU-only on synthetic data. Markers: `slow` (kernel-dependent integration), `requires_config`, `requires_kernels`. Fixtures live in `tests/conftest.py`. See `tests/TESTS.md` for the full module-by-module breakdown.
+All tests run CPU-only on synthetic data. Markers: `slow` (kernel-dependent integration), `requires_config`, `requires_kernels`, `requires_larndsim`. Fixtures live in `tests/conftest.py`. See `tests/TESTS.md` for the full module-by-module breakdown.
 
 ### Interactive viewer / GIF export
 ```bash
@@ -278,13 +280,13 @@ python3 viewer/export_gif.py output/step_deposit/sim_step_deposit_run0.h5 --even
 - Factory pattern: per-volume functions built at init, captured in JIT closure
 - Padding entries have `de=0` → zero charges after recombination → zero contributions everywhere downstream (single masking point in `compute_volume_physics`)
 
-### Tiered production (planned)
-Sim cost is linear in capacities (`sim_time ≈ 0.13 + 5.4µs × maxg`). A single conservative `maxg` (sized for the tail) pays worst-case cost on every event. **Tiered routing** builds two `DetectorSimulator` instances (medium + high) with different `maxg`/`total_pad`/`max_keys` and routes per-event based on the **exact n_groups** (free on the host after load via `len(deposits.group_to_track[v])`):
+### Tiered production (`--maxg-medium`)
+Sim cost is linear in capacities (`sim_time ≈ 0.13 + 5.4µs × maxg`). A single conservative `maxg` (sized for the tail) pays worst-case cost on every event. **Tiered routing** builds two `DetectorSimulator` instances (medium + high) that differ only in `maxg` and routes per-event based on the **exact n_groups** (free on the host after load via `len(deposits.group_to_track[v])`):
 ```python
 max_ng = max(len(g2t) for g2t in deposits.group_to_track)
-sim = sim_high if max_ng >= maxg_medium else sim_medium
+sim = sim_high if max_ng > maxg_medium else sim_medium
 ```
-Per-volume routing is not practical: `lax.scan`/`vmap` require uniform shapes across the volume axis, and all capacities are shared within one simulator. Per-event routing with two simulators requires zero changes to `tools/` — only `run_batch.py` dispatch logic + a second production config YAML. GPU memory is sequential (only one sim runs at a time). Profiler emits both medium (p99) and high (max + margin) configs. Expected ~2× throughput improvement over single-high for the doraemon dataset.
+Per-volume routing is not practical: `lax.scan`/`vmap` require uniform shapes across the volume axis, and all capacities are shared within one simulator. Per-event routing with two simulators needs no changes to `tools/` — it is `run_batch.py` dispatch logic; both tiers come from one production config (`maxg`, `maxg_medium`) and share every other capacity. GPU memory is sequential (only one sim runs at a time).
 
 ### Segment Correspondence
 - Deposits grouped into runs of N consecutive steps per track, split on spatial gaps

@@ -43,7 +43,7 @@ JAX_PLATFORM_NAME=cpu python3 -m pytest tests/ -v
 
 # One module, or one test
 JAX_PLATFORM_NAME=cpu python3 -m pytest tests/test_recombination.py -v
-JAX_PLATFORM_NAME=cpu python3 -m pytest tests/test_recombination.py::test_mip_survival -v
+JAX_PLATFORM_NAME=cpu python3 -m pytest tests/test_recombination.py::TestComputeQuantaModifiedBox::test_mip_survival_fraction -v
 
 # With coverage
 JAX_PLATFORM_NAME=cpu python3 -m pytest tests/ -m "not slow" --cov=tools --cov-report=term-missing
@@ -59,6 +59,7 @@ deterministic and reproducible.
 | `slow` | Kernel-dependent integration and the full-resolution pixel simulation. Excluded from the fast tier. |
 | `requires_config` | Needs a detector config YAML. |
 | `requires_kernels` | Needs the response-kernel NPZ files in `tools/responses/`. |
+| `requires_larndsim` | Needs the larnd-sim-jax reference tree on `PYTHONPATH`; skipped when `larndsim` cannot be imported. |
 
 Run only the fast tier with `-m "not slow"`; run only the heavy tier with
 `-m "slow"`.
@@ -94,7 +95,7 @@ nbstripout --verify notebooks/getting_started/00_quickstart.ipynb  # check
 
 ## CI gates
 
-Two GitHub Actions workflows guard the repo:
+Three GitHub Actions workflows guard the repo:
 
 - **`tests.yml`** — runs the fast tier (`pytest -m "not slow"`) on Python 3.10,
   3.11, and 3.12. This is the **merge gate**. A separate `pytest-slow` job runs
@@ -104,6 +105,8 @@ Two GitHub Actions workflows guard the repo:
 - **`nbstripout-check.yml`** — a **hard gate** that fails if any committed
   notebook still contains outputs or execution counts. If it fails, run
   `nbstripout <notebook>` (or install the clean filter above) and recommit.
+- **`docs.yml`** — builds the documentation site with `mkdocs build --strict`,
+  executing the `docs/tutorials/` notebooks on CPU.
 
 ## The honesty principle
 
@@ -115,13 +118,14 @@ Two rules keep the docs from drifting away from the code:
   narrative tables too: the [units table](../physics/units.md) and the
   [capacity glossary](../concepts/capacities.md) are canonical; link to them
   rather than restating them.
-- **Notebooks run against the real API.** Every notebook is CI-runnable on
-  synthetic data (no external files), so an executed notebook that references a
+- **Notebooks run against the real API.** Every notebook except
+  `production/view_production.ipynb` (which reads existing production output)
+  runs on synthetic data (no external files), so an executed notebook that references a
   removed or renamed API fails loudly. Keep the synthetic-data path working when
   you change signatures.
 
 !!! note "Notebook execution in CI is planned"
-    The current CI runs pytest and the nbstripout gate; automated
-    `jupyter nbconvert --execute` of the notebooks on the synthetic path is
-    planned (see [`docs/PLAN.md`](https://github.com/DeepLearnPhysics/JAXTPC/blob/main/docs/PLAN.md) §12–§14), not yet wired. Until it
+    The current CI runs pytest, the nbstripout gate and the docs build (which
+    executes only the `docs/tutorials/` notebooks); automated execution of the
+    `notebooks/` tree on the synthetic path is planned (see [`docs/PLAN.md`](https://github.com/DeepLearnPhysics/JAXTPC/blob/main/docs/PLAN.md) §12–§14), not yet wired. Until it
     lands, run the notebooks locally after changing a public API.

@@ -869,8 +869,8 @@ class DetectorSimulator:
             # The box is indexed by group_id (first dim = maxg); a group_id >=
             # maxg would be silently clipped (corrupting the result), so detect
             # it on the host (group_ids are known at load) and raise — caught by
-            # run_batch, logged as maxg_overflow, skipped, reprocessed at higher
-            # maxg. Always active when box_enabled (no env gating).
+            # run_batch, logged as maxg_overflow and skipped (not reprocessed).
+            # Always active when box_enabled (no env gating).
             if cfg.track_hits is not None and cfg.track_hits.box_enabled:
                 maxg = cfg.track_hits.maxg
                 for vi, vd in enumerate(deposits.volumes):

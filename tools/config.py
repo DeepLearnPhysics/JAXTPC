@@ -78,14 +78,14 @@ class TrackHitsConfig(NamedTuple):
     """Configuration for track hit labeling.
 
     Threshold units differ per readout: wire hits are in ENC (electrons), pixel
-    hits are in ADC. So ``inter_thresh`` (and the downstream host-side
-    ``corr_threshold``) are interpreted in ENC for wire and ADC for pixel —
-    same field, different units.
+    hits are in electron/us. So ``inter_thresh`` (and the downstream host-side
+    ``hits_threshold``) are interpreted in ENC for wire and electron/us for
+    pixel — same field, different units.
     """
     max_tracks: int         # Max tracks for array pre-allocation
     max_keys: int           # Max unique (track, wire, time) combinations (merge path)
     hits_chunk_size: int    # Deposits per fori_loop chunk (must divide padding tiers)
-    inter_thresh: float     # In-JIT pruning threshold (merge & box). Units: ENC (wire) / ADC (pixel)
+    inter_thresh: float     # In-JIT pruning threshold (merge & box). Units: ENC (wire) / electron/us (pixel)
     # Group-as-bucket ("box") path (production default). box_enabled selects it
     # over the sort-merge fallback. maxg bounds the per-event group count (box
     # first dim); the sim raises maxg_overflow above it. Box dims cover each
