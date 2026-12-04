@@ -11,7 +11,7 @@ previous stage 2.
       --ids-file ids300.txt --s1-args '--truth <truth.npz> <generator settings>' --s2-args '--truth <truth.npz>' \\
       --s1-res '<sbatch resources>' --s2-res '<sbatch resources>' [--sif <container>] --out-dir out/it300 --log-dir logs
 
-Outputs: <out-dir>/s1it<k>_<task>.npy (stage 1 of outer iteration k), <out-dir>/s2it<k>.npz (stage 2), iterate.log, and
+Outputs: <out-dir>/s1it<k>_<task>.npy (stage 1 of outer iteration k; part_s1it<k>_<task>.npy until the task exits cleanly), <out-dir>/s2it<k>.npz (stage 2), iterate.log, and
 state.json after each step (rerunning the same command resumes from it). The driver itself only submits and waits
 (sbatch --wait): run it as a small CPU job or in the background.
 """
@@ -41,6 +41,7 @@ ap.add_argument('--warm', action='store_true', help='warm-start each stage 2 fro
 ap.add_argument('--s2-init', default='', help='iteration 0 stage 2: start from this stage-2 npz (field and charge globals), with or without --warm')
 ap.add_argument('--s1-res', required=True, help='sbatch options of a stage-1 array task (partition, account, GPU, memory, time)')
 ap.add_argument('--s2-res', required=True, help='sbatch options of the stage-2 job')
+ap.add_argument('--s1-retries', type=int, default=3, help='resubmit stage-1 tasks that ended without output this many times')
 ap.add_argument('--s1-max', type=int, default=0, help='at most this many stage-1 array tasks at once (0: no limit)')
 ap.add_argument('--max-outer', type=int, default=5)
 ap.add_argument('--tol', type=float, default=1 / 3)
@@ -87,6 +88,27 @@ def run_job(body, res, name, array=None):
     log(f'{name} ended (sbatch rc {r.returncode}): {r.stdout.strip()} {r.stderr.strip()[-400:]}')
 
 
+def run_s1(j, fs):
+    """Stage 1 at --fit-scale fs into <OUT>/s1it<j>_<task>.npy. run_stage1 saves after every muon, so each task writes
+    part_s1it<j>_<task>.npy and renames it only when it exits cleanly: a preempted task leaves no s1it file (a partial
+    output would pass the existence check). Tasks without output are resubmitted up to --s1-retries times. Returns the
+    tasks still missing.
+    Preempted tasks end CANCELLED, not requeued, so a missing output after sbatch --wait is the normal case. If a task were
+    requeued instead (sbatch --wait can return before a requeued task reruns), the retry would submit a duplicate of it;
+    both write the same output, the later rename wins."""
+    out, part = f'{OUT}/s1it{j}_$ID.npy', f'{OUT}/part_s1it{j}_$ID.npy'
+    body = ('ID=$SLURM_ARRAY_TASK_ID\n' + ' '.join([PY, 'run_stage1.py', '--ids', f'$(sed -n "$((ID + 1))p" {IDSF})', '--fit-scale', fs,
+                                                   args.s1_args, '--out', part]) + f'\nmv {part} {out}')
+    missing = lambda: [i for i in range(NTASK) if not os.path.exists(f'{OUT}/s1it{j}_{i}.npy')]
+    for r in range(1 + args.s1_retries):
+        todo = missing()
+        if not todo: break
+        if r: log(f'stage-1 tasks {todo} without output (preempted?): resubmit ({r}/{args.s1_retries})')
+        run_job(body, args.s1_res, f'{args.name}-s1it{j}', array=','.join(map(str, todo)) + (f'%{args.s1_max}' if args.s1_max else ''))
+        if args.dry: break
+    return missing()
+
+
 def globals_of(fn):
     z = np.load(fn)
     return [str(n) for n in z['gnames']], z['phi'], np.sqrt(np.diag(z['cov_glob']))
@@ -127,14 +149,9 @@ while True:
             log('maximum outer iterations reached'); json.dump(st, open(STF, 'w'), indent=1); break
         st['scale'] = eff; st['s1_pending'] = k + 1              # stage 1 at the new linearisation point
     fs = ','.join(f'{n}={v:.7g}' for n, v in st['scale'].items())
-    body = ('ID=$SLURM_ARRAY_TASK_ID\n' + ' '.join([PY, 'run_stage1.py', '--ids', f'$(sed -n "$((ID + 1))p" {IDSF})', '--fit-scale', fs,
-                                                    args.s1_args, '--out', f'{OUT}/s1it{k + 1}_$ID.npy']))
     json.dump(st, open(STF, 'w'), indent=1)
-    todo = [i for i in range(NTASK) if not os.path.exists(f'{OUT}/s1it{k + 1}_{i}.npy')]
-    if todo:
-        run_job(body, args.s1_res, f'{args.name}-s1it{k + 1}', array=','.join(map(str, todo)) + (f'%{args.s1_max}' if args.s1_max else ''))
+    miss = run_s1(k + 1, fs)
     if args.dry: break
-    miss = [i for i in range(NTASK) if not os.path.exists(f'{OUT}/s1it{k + 1}_{i}.npy')]
     if miss: log(f'stage-1 tasks without output: {miss}: stop (rerun the same command to resume)'); break
     st['data'] = f'{OUT}/s1it{k + 1}_*.npy'; st['k'] = k + 1; st.pop('s1_pending', None)
     json.dump(st, open(STF, 'w'), indent=1)
