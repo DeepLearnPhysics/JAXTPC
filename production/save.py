@@ -205,14 +205,14 @@ def _write_entry(f, event_key, n_volumes, source_event_idx, event_id, attrs):
 
 def _save_sparse_plane(g, coords, values):
     """One plane's sensor cells, sorted by the coordinates in order, as
-    ``delta_<c>`` (int16) from ``<c>_start`` plus ``values``."""
-    if len(values) == 0:
-        return
+    ``delta_<c>`` (int16) from ``<c>_start`` plus ``values``. A plane with no
+    cell has the same datasets, zero-length, and ``<c>_start = 0``."""
     order = np.lexsort(tuple(c for _, c in reversed(coords)))
     for name, c in coords:
         c = np.asarray(c, dtype=np.int32)[order]
-        _put(g, f'delta_{name}', np.diff(c, prepend=c[0]).astype(np.int16))
-        g.attrs[f'{name}_start'] = int(c[0])
+        start = int(c[0]) if len(c) else 0
+        _put(g, f'delta_{name}', np.diff(c, prepend=start).astype(np.int16))
+        g.attrs[f'{name}_start'] = start
     _put(g, 'values', values[order])
     g.attrs['n_pixels'] = len(values)
 

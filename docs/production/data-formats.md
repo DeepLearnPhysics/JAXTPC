@@ -110,6 +110,10 @@ coordinates are stored as successive differences from a `*_start` attribute,
     attrs: py_start, pz_start, time_start, n_pixels
 ```
 
+Every volume/plane group carries all of its datasets and attrs, in sensor, hits
+and step_deposit alike: a plane with no cell has them zero-length (`P = 0`), with
+`n_pixels = 0` and every `*_start = 0`.
+
 Digitized wire `values` are raw ADC = pedestal + signal; subtract the plane's
 `pedestal`. Pixel `values` are the mean induced current over the tick in
 electron/µs (`config.attrs['pixel_units']`); a fully collected electron gives
