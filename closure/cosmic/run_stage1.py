@@ -86,16 +86,29 @@ def log(*a):
 
 
 PT = Truth(args.truth, C.BOX, T=C.T_K)
+FIT_SCALE = {k: float(v) for k, v in (kv.split('=') for kv in args.fit_scale.split(',') if kv)}
+# Velocity is an exact transformation of the image model: at fixed drift time t the model places a deposit at apparent
+# x = v_fit t, so the image rendered at the generator velocity is the model's image of the curve stretched by
+# S_APP = v_fit / v_gen in x (distance from the anode). The truth start curve and the volume mask live in that frame;
+# the stretched curve reaches S_APP x the drift length, so the mask margin grows by (S_APP - 1) LX.
+S_APP = FIT_SCALE.get('velocity_cm_us', 1.) / args.gen_velocity
+MASK_CM = args.mask_margin + max(S_APP - 1., 0.) * LX
 sim = DetectorSimulator(C.wire_cfg(args.post_window), include_track_hits=False, differentiable=True, n_segments=NSEG, iterate_mode='scan',
-                        segment_mask_margin_cm=args.mask_margin)
+                        segment_mask_margin_cm=MASK_CM)
 noise = Noise(sim.config, args.noise, args.taps_tol)
 _P = sim.default_sim_params
-FIT_SCALE = {k: float(v) for k, v in (kv.split('=') for kv in args.fit_scale.split(',') if kv)}
 PRM_FIT = _P._replace(**{k: getattr(_P, k) * v for k, v in FIT_SCALE.items()})
 S1 = Stage1(sim, noise, nseg=NSEG, group=GRP, node_cm=args.node_cm, iters=args.iters, kappa=args.kappa,
             cap_patches=args.cap_patches, dch=args.dch, prm=PRM_FIT, log=log)
 NPL = sim.config.volumes[0].n_planes
-if FIT_SCALE: log(f'[fit-scale] image model at {FIT_SCALE} x nominal')
+if FIT_SCALE: log(f'[fit-scale] image model at {FIT_SCALE} x nominal; apparent-x stretch of the start/truth curve {S_APP:.6g}, '
+                  f'volume mask margin {MASK_CM:.2f} cm')
+
+
+def app_mm(ra):                                               # true apparent curve in the fit model's frame (simulator mm)
+    return to_global_mm(ra * np.array([S_APP, 1., 1.]), LZ)
+
+
 PRM_GEN = _P._replace(velocity_cm_us=_P.velocity_cm_us * args.gen_velocity, lifetime_us=_P.lifetime_us * args.gen_lifetime,
                       diffusion_trans_cm2_us=_P.diffusion_trans_cm2_us * args.gen_diffusion,
                       diffusion_long_cm2_us=_P.diffusion_long_cm2_us * args.gen_diffusion)
@@ -191,7 +204,7 @@ def pulls(mu, f):
     """Honesty checks: (1) fitted curve vs true apparent curve, transverse, at ~2 cm spacing;
     (2) end points; (3) cumulative charge. Covariances from H^-1 (finite-difference propagation)."""
     th = f['theta']; P = len(th); Cv = np.linalg.inv(f['H'])[:P, :P]
-    ag = to_global_mm(mu['ra'], LZ)
+    ag = app_mm(mu['ra'])
     NN, tn = f['NN'], f['tn']; E = np.stack([f['e1'], f['e2']])
 
     def nodes_np(t):
@@ -254,7 +267,7 @@ for i in (args.ids if args.ids else range(args.first, args.first + args.muons)):
     try:                                                      # one bad muon must not cost the batch
         obs, S = observe(mu, i)
         rng = np.random.RandomState(50000 + i)
-        ag = to_global_mm(mu['ra'], LZ)
+        ag = app_mm(mu['ra'])
         if args.start == 'hits':
             A0, B0, ag0, L0, hi = hit_start(obs, GEO, TICK_MM, NSEG, thr=args.hit_thr, rng=rng)
             if L0 > 700.: raise RuntimeError(f'hit start longer than the box diagonal ({L0:.0f} cm)')
@@ -285,7 +298,7 @@ for i in (args.ids if args.ids else range(args.first, args.first + args.muons)):
             A0 = ag[0] + args.init_mm * rng.standard_normal(3); B0 = ag[-1] + args.init_mm * rng.standard_normal(3)
             m0 = float(np.mean(mu['de'])) * GRP                         # MeV per group
             q0 = mu['de'].reshape(NG, GRP).sum(1) if args.init_mm == 0 else np.full(NG, m0)
-            ag0, L0 = ag, mu['L']; jit = lambda sh: args.init_mm * rng.standard_normal(sh)
+            ag0, L0 = ag, (mu['L'] if S_APP == 1 else np.linalg.norm(np.diff(ag, axis=0), axis=1).sum() / 10); jit = lambda sh: args.init_mm * rng.standard_normal(sh)
             starts = [(A0, B0, ag0, L0)]
         c_true = 0.                                           # <O-S, K(O-S)> at the true deposits (diagnostic)
         for pl, (o, s) in enumerate(zip(obs, S)):

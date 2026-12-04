@@ -513,7 +513,7 @@ class Stage2:
             self._gm_bucket(nb)
         self.ref_ok = False
         if self.G:
-            self.Sg = sum(m['Sg'] for m in self.mu); self.gg = sum(m['gg'] for m in self.mu)
+            self.Sg = sum((m['Sg'] for m in self.mu), np.zeros((self.G, self.G))); self.gg = sum((m['gg'] for m in self.mu), np.zeros(self.G))
         self.set_phi(self.phi, force=True)
 
     def set_phi(self, phi, force=False):
