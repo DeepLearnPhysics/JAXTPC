@@ -122,8 +122,6 @@ def load_event_sensor(sensor_path, event_idx, as_sparse=False):
             v = int(vk.split('_')[1])
             for plane in evt[vk]:
                 g = evt[vk][plane]
-                if 'values' not in g:        # no cell above threshold
-                    continue
                 values = g['values'][()]
                 if pixel:
                     py, pz, t = _cells(g, ('py', 'pz', 'time'))

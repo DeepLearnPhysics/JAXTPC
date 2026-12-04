@@ -99,6 +99,35 @@ def test_pixel_values_are_int32(tmp_path):
         assert 'electrons_per_adc' not in f['config'].attrs
 
 
+@pytest.mark.parametrize('readout', ['wire', 'pixel'])
+def test_empty_plane_has_zero_length_datasets(tmp_path, readout):
+    """A plane with no cell keeps the full layout, zero-length."""
+    from tools.config import create_digitization_config
+    cfg, params = _cfg(readout)
+    e = np.zeros(0, np.int32)
+    if readout == 'wire':
+        dig = create_digitization_config(pedestal_collection=400, pedestal_induction=2000)
+        signals = {(0, 0): _wire([], [], []), (0, 1): _wire([10], [20], [42.0])}
+        names, plane, vdtype = ('wire', 'time'), 'U', np.uint16
+    else:
+        dig = None
+        signals = {(0, 0): {'pixel_y': e, 'pixel_z': e, 'time': e,
+                            'values': np.zeros(0, np.float32)}}
+        names, plane, vdtype = ('py', 'pz', 'time'), 'Pixel', np.int32
+    p = str(tmp_path / 's.h5')
+    _write(p, cfg, params, signals, dig)
+    with h5py.File(p, 'r') as f:
+        g = f[f'entry_000000/volume_0/{plane}']
+        for c in names:
+            assert g[f'delta_{c}'].shape == (0,) and g[f'delta_{c}'].dtype == np.int16
+            assert g.attrs[f'{c}_start'] == 0
+        assert g['values'].shape == (0,) and g['values'].dtype == vdtype
+        assert g.attrs['n_pixels'] == 0
+        assert ('pedestal' in g.attrs) == (readout == 'wire')
+    sp, _, _ = load_event_sensor(p, 0, as_sparse=True)
+    assert len(sp[(0, 0)]['values']) == 0
+
+
 def test_config_and_viz_config(tmp_path):
     cfg, params = _cfg()
     p = str(tmp_path / 's.h5')

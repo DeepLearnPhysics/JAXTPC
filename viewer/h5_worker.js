@@ -225,7 +225,7 @@ function decodeSensor(idx) {
       if (isPixel) {
         // Pixel mode: read (py, pz, time, value) and project into 3 2D planes
         const g = vg.get('Pixel');
-        if (g && g.get('values')) {   // int32 pixel values (no cell above threshold: no datasets)
+        if (g) {   // int32 pixel values (an empty plane has zero-length datasets)
           const dpy = new Int16Array(g.get('delta_py').value);
           const dpz = new Int16Array(g.get('delta_pz').value);
           const dt = new Int16Array(g.get('delta_time').value);
@@ -276,7 +276,7 @@ function decodeSensor(idx) {
         for (let p = 0; p < nPlanes; p++) {
           const pl = WIRE_LABELS[p];
           const g = vg.get(pl);
-          if (!g || !g.get('values')) continue;    // no cell above threshold
+          if (!g) continue;
           const dw = new Int16Array(g.get('delta_wire').value);
           const dt = new Int16Array(g.get('delta_time').value);
           const rawVals = g.get('values').value;
