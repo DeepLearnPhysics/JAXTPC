@@ -17,7 +17,6 @@ recompilation. Volume iteration uses lax.scan (default) or vmap.
 """
 
 import os
-import warnings
 
 import numpy as np
 import jax
@@ -386,15 +385,16 @@ class DetectorSimulator:
         return maps
 
     def _check_sce_params(self, sim_params):
-        """Warn once when a simulator built with SCE maps is called without them
-        (sim_params.sce_models None, e.g. SimParams from create_sim_params): that call
-        runs without SCE. Start from simulator.default_sim_params to keep the maps."""
-        if (self._include_sce and sim_params.sce_models is None
-                and not getattr(self, '_warned_sce_off', False)):
-            self._warned_sce_off = True
-            warnings.warn('SimParams.sce_models is None: this call runs WITHOUT space-charge '
-                          'effects although the simulator loaded SCE maps; use '
-                          'simulator.default_sim_params._replace(...) to keep them.', stacklevel=3)
+        """Refuse to run a simulator built with SCE maps without them.
+
+        sim_params.sce_models None (e.g. SimParams from create_sim_params) would
+        silently drop space-charge effects; start from simulator.default_sim_params,
+        which carries the maps. Running without SCE needs a simulator built without it."""
+        if self._include_sce and sim_params.sce_models is None:
+            raise ValueError(
+                'SimParams.sce_models is None, but this simulator was built with SCE maps: '
+                'use simulator.default_sim_params._replace(...) to keep them (or build a '
+                'simulator with include_electric_dist=False to run without SCE).')
 
     def _print_summary(self):
         """Print configuration summary after initialization."""

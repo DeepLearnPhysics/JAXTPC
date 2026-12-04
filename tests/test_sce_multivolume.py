@@ -21,7 +21,8 @@ scanned with the volumes).
   direction; sharing gives the same corrections as per-volume copies
 - interpolate_maps (corner gather from the stacked maps) == interpolate_map_3d
 - one compile per simulator: several events and a swapped same-shape map via
-  SimParams.sce_models keep _cache_size() == 1 (scan and vmap)
+  SimParams.sce_models keep _cache_size() == 1 (scan and vmap); an SCE simulator
+  refuses sce_models=None; jax.grad reaches the map values
 All CPU, synthetic maps.
 """
 
@@ -571,5 +572,42 @@ def test_sce_single_compile_and_swap(tmp_path, compact_detector, mode):
     assert sim._calculator_jit._cache_size() == 1                  # swapped maps: no recompile
     assert float(out_b.volumes[1].charge[0]) < 0.99 * q_a          # and they are used
 
-    with pytest.warns(UserWarning, match='WITHOUT space-charge'):
+    with pytest.raises(ValueError, match='built with SCE maps'):
         sim.process_event(event(0), sim_params=params._replace(sce_models=None))
+    assert sim._calculator_jit._cache_size() == 1
+
+
+@pytest.mark.requires_kernels
+@pytest.mark.requires_config
+@pytest.mark.skipif(not _HAS_KERNELS, reason='response kernels missing')
+def test_gradient_reaches_map_values(tmp_path, compact_detector):
+    """jax.grad of the light-path charge w.r.t. SimParams.sce_models: finite, nonzero on the E-field
+    channels of the maps (recombination depends on |E|); grad over the whole SimParams is allowed."""
+    from tools.loader import build_deposit_data
+    from tools.simulation import DetectorSimulator
+
+    det = compact_detector()
+    vols = [_vol(v['geometry']['ranges'][0], v['geometry']['drift_direction'], v['geometry']['ranges'][1],
+                 v['geometry']['ranges'][2]) for v in det['volumes']]
+    p = str(tmp_path / 'g.h5')
+    save_sce_data(p, [_uniform_entry(v, e_mag=e) for v, e in zip(vols, (E0, 0.8 * E0))])
+    sim = DetectorSimulator(det, total_pad=8, response_chunk_size=8, include_track_hits=False,
+                            include_electric_dist=True, electric_dist_path=p)
+    d = build_deposit_data(np.array([[-1000.0, 50.0, 0.0], [1000.0, -50.0, 0.0]], np.float32),
+                           np.full(2, 2.0, np.float32), np.full(2, 3.0, np.float32), sim.config,
+                           theta=np.full(2, np.pi / 4, np.float32), phi=np.zeros(2, np.float32),
+                           track_ids=np.zeros(2, np.int32))
+    params = sim.default_sim_params
+
+    def charge(prm):
+        out = sim.process_event_light(d, sim_params=prm)
+        return sum(jnp.sum(v.charge) for v in out.volumes)
+
+    g = jax.grad(lambda sm: charge(params._replace(sce_models=sm)))(params.sce_models)
+    gm = np.asarray(g.maps)
+    assert np.all(np.isfinite(gm))
+    for u in range(gm.shape[0]):                       # each volume's map gets its own gradient
+        assert np.abs(gm[u, ..., :3]).sum() > 0
+    g_all = jax.grad(charge)(params)                   # whole SimParams (map_index is float)
+    assert np.all(np.isfinite(np.asarray(g_all.sce_models.maps)))
+    np.testing.assert_allclose(np.asarray(g_all.sce_models.maps), gm, rtol=1e-6)

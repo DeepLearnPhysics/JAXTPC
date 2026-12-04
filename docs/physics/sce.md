@@ -107,9 +107,11 @@ params = sim.default_sim_params._replace(sce_models=other_maps)
 sim.process_event(deposits, sim_params=params)
 ```
 
-`sce_models=None` runs without SCE (one separate compile). A simulator built
-with SCE warns once if it is called with `sce_models=None`, e.g. with
-`SimParams` from `create_sim_params`; start from `sim.default_sim_params`.
+A simulator built with SCE **raises** `ValueError` if called with
+`sce_models=None` (e.g. `SimParams` from `create_sim_params`, which carries no
+maps), so SCE is never dropped silently; start from `sim.default_sim_params`.
+Running without SCE needs a simulator built without it
+(`include_electric_dist=False`).
 
 ### Producing a map
 
@@ -155,8 +157,9 @@ and the corrected `(y, z)` into wire/pixel projection.
 The interpolation is built from JAX primitives and is linear in the map values,
 and `SimParams.sce_models` is a JIT argument of the differentiable path too, so
 gradients flow with respect to deposit **positions** and to the **map values**
-(`sce_models.maps`). `map_index` is stored as float32 so that `jax.grad` over a
-whole `SimParams` is allowed; its gradient is meaningless. No optimizable or
+(`sce_models.maps`; tested through `process_event_light`, where the charge
+depends on the field). `map_index` is stored as float32 so that `jax.grad` over
+a whole `SimParams` is allowed; its gradient is meaningless. No optimizable or
 learned SCE model beyond these grids exists.
 
 ## Toy / utility generators

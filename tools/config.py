@@ -678,7 +678,8 @@ def create_sim_params(detector_config, recombination_model='modified_box',
         SCE. A simulator built with ``include_electric_dist=True`` puts its maps
         in ``simulator.default_sim_params``; maps of the same shapes can be
         swapped per call (``params._replace(sce_models=...)``) without
-        recompiling. None compiles a separate no-SCE variant.
+        recompiling. None is SCE off, valid only for a simulator built
+        without SCE (one built with SCE raises on None).
     """
     from tools.geometry import get_drift_velocity
     velocity_cm_us = get_drift_velocity(detector_config)

@@ -47,7 +47,7 @@ JAXTPC/
 │   ├── scan_values.py         # CPU-only values + config patch + plots
 │   ├── find_optimal_chunks.py # Two-pass timing → response_chunk, hits_chunk
 │   └── threshold_analysis.py  # Post-sim sweep → threshold_adc, hits_threshold
-├── tests/                     # Pytest suite (377 tests, CPU-only, synthetic data)
+├── tests/                     # Pytest suite (378 tests, CPU-only, synthetic data)
 │   └── conftest.py            # Fixtures: jax_key, minimal_detector_config, ...
 ├── viewer/                    # Interactive 3D/2D HTML viewer + GIF export
 │   ├── serve_viewer.py        # Local HTTP server with byte-range HDF5 support
@@ -98,7 +98,7 @@ Deposits are split by x-position into volumes during loading (`build_deposit_dat
 Two parameter bundles control the simulation:
 
 - **`SimConfig`** (static, closure-captured) — Array dimensions, mode flags, volume geometry, plane names. Changing any value requires JIT recompilation.
-- **`SimParams`** (dynamic, JIT argument) — Physics scalars (velocity, lifetime, diffusion coefficients, recombination parameters) optional NN response models, and SCE maps (`sce_models`: distinct maps kept once, swappable per call if same shapes; None = SCE off). Can be changed without recompilation. In the production path (`process_event`) the diffusion table is built at construction from the config, so changing the diffusion coefficients or velocity in `SimParams` does not change the diffusion blur there; build a new simulator. `forward` recomputes it.
+- **`SimParams`** (dynamic, JIT argument) — Physics scalars (velocity, lifetime, diffusion coefficients, recombination parameters), optional NN response models, and SCE maps (`sce_models`: distinct maps kept once, swappable per call if same shapes; None only for a simulator built without SCE, otherwise it raises). Can be changed without recompilation. In the production path (`process_event`) the diffusion table is built at construction from the config, so changing the diffusion coefficients or velocity in `SimParams` does not change the diffusion blur there; build a new simulator. `forward` recomputes it.
 
 Detector geometry is defined in YAML (`config/cubic_wireplane_config.yaml`):
 ```yaml
