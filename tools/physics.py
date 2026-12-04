@@ -33,18 +33,18 @@ from tools.wires import (
 def compute_phi_drift(efield_correction, theta, phi, field_strength_Vcm):
     """Compute angle between track direction and local E-field.
 
-    Parameters
-    ----------
-    efield_correction : (N, 3) dimensionless correction vector (E_local / |E_nominal|)
-    theta : (N,) polar angle of track direction
-    phi : (N,) azimuthal angle of track direction
-
     The track angles are in the GLOBAL frame (the loader transforms positions
     to the volume-local frame, not theta/phi), so ``efield_correction`` must be
     in the global axis orientation too: the SCE maps store the field along
     x_local, and ``make_sce_fn`` converts it back to global components. (For a
     drift_direction = +1 volume the local x axis is reversed; mixing a local
     field with global angles would flip the sign of the x term of track . E.)
+
+    Parameters
+    ----------
+    efield_correction : (N, 3) dimensionless correction vector (E_local / |E_nominal|)
+    theta : (N,) polar angle of track direction
+    phi : (N,) azimuthal angle of track direction
     field_strength_Vcm : scalar, nominal E-field magnitude (V/cm)
 
     Returns
