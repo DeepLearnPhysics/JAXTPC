@@ -314,6 +314,37 @@ def make_kernel(charge, G=0):
     return kernel
 
 
+def gn_check(A, dec, gn_tol, K, stop='decrement', gnames=()):
+    """Convergence status of a Gauss-Newton stop. A = F + prior (the curvature the step was solved with), dec = the last
+    Newton decrement, K = the number of field coefficients (the rest are globals), stop = why the loop ended ('decrement':
+    dec < gn_tol; 'line search': no decrease down to t 1/64; 'iterations': the limit; 'nonpositive decrement').
+    Converged only if stop == 'decrement', 0 <= dec < gn_tol and A is positive definite. The step (Stage2.newton_step)
+    floors the curvature at EIG_FLOOR, so its decrement stays positive on an indefinite A: the PD test on A itself is
+    the check. It is on the Jacobi-scaled A in float64 (eigh): its smallest eigenvalue, the mode's weight on the globals
+    (|v[K:]|^2) and its largest entry name it 'field' or 'globals'.
+    Returns a dict: converged, reason, stop, newton_dec, min_eig (Jacobi-scaled), min_eig_raw, min_eig_mode,
+    min_eig_glob_weight, min_eig_top."""
+    A = np.asarray(A, np.float64); A = 0.5 * (A + A.T)
+    d = np.sqrt(np.abs(np.diag(A))); d = np.where(d > 0, d, 1.)
+    ev, V = np.linalg.eigh(A / np.outer(d, d)); v = V[:, 0]
+    wg = float(np.sum(v[K:] ** 2)); top = int(np.argmax(np.abs(v)))
+    topn = (f'c{top}' if top < K else (list(gnames)[top - K] if len(gnames) > top - K else f'g{top - K}'))
+    evr = float(np.linalg.eigvalsh(A)[0])
+    mode = 'globals' if wg > 0.5 else 'field'
+    pd = bool(ev[0] > 0)
+    why = []
+    if stop == 'iterations': why.append('iteration limit reached')
+    if stop == 'line search': why.append('line search found no decrease')
+    if np.isfinite(dec) and dec < 0 and stop != 'nonpositive decrement': why.append(f'negative Newton decrement {dec:.4g}')
+    if stop == 'nonpositive decrement': why.append(f'Newton decrement {dec:.4g} <= 0')
+    if not pd: why.append(f'F + prior not positive definite: min Jacobi-scaled eigenvalue {ev[0]:.3g} (raw {evr:.3g}), '
+                          f'{mode} mode (globals weight {wg:.2g}, largest entry {topn})')
+    conv = stop == 'decrement' and np.isfinite(dec) and 0 <= dec < gn_tol and pd
+    if conv: why = [f'Newton decrement {dec:.4g} < {gn_tol:g}, F + prior PD (min Jacobi-scaled eigenvalue {ev[0]:.3g})']
+    return dict(converged=bool(conv), reason='; '.join(why), stop=stop, newton_dec=float(dec), min_eig=float(ev[0]),
+                min_eig_raw=evr, min_eig_mode=mode, min_eig_glob_weight=wg, min_eig_top=topn)
+
+
 class Stage2:
     """Profiled Gauss-Newton for the field of ``model`` (calib.potential.PotModel) from ``muons``:
     stage-1 summaries (calib.stage1.summarize) each with 'crt' (2, 3) cm, frame F.
@@ -337,6 +368,7 @@ class Stage2:
                  marginal='kappa', track_passes=3, track_tol=0.1, gn_tol=1.0, globals_=(), glob_sd=1.0, glob_step=0.1, log=print):
         self.model, self.K, self.log = model, model.K, log
         self.gnames = list(globals_); self.G = G = len(self.gnames); self.KG = model.K + G
+        self.gn_status = None                                 # set by gn (gn_check): converged flag + reason
         self.glob_step = glob_step                            # trust region on the charge globals per step (newton_step)
         self.charge = Charge(self.gnames, recomb_params, recomb_model, kappa=kappa)
         self.lo, self.hi = model.lo, model.hi
@@ -837,7 +869,10 @@ class Stage2:
         report(it, c, chi2): optional progress line. hook(c, TR) -> (TR, stable): called after every accepted step (e.g. the
         momentum posteriors); it may change the objective, which is then re-evaluated at c, and the fit stops only once the
         hook reports stable (and the step is below gn_tol or finds no decrease). Returns c, F, chi2, tracks. Muons whose chi2
-        is not finite are dropped (logged): one would make the objective infinite and stop the fit."""
+        is not finite are dropped (logged): one would make the objective infinite and stop the fit.
+        Sets self.gn_status (gn_check): converged only if the fit stopped on 0 <= Newton decrement < gn_tol with F + prior
+        positive definite; a non-positive decrement, an indefinite F + prior, a stalled line search or the iteration limit
+        are reported as not converged. The optimisation itself is unchanged."""
         def acc(c, TR):
             F, g, chi2, TR = self.accumulate(c, TR, self.track_passes)
             bad = ~np.isfinite(self.pm)
@@ -848,12 +883,13 @@ class Stage2:
             return F, g, chi2, TR
         F, g, chi2, TR = acc(c, TR)
         P = self.prior; cp = self.c_prior; obj = chi2 + (c - cp) @ P @ (c - cp)
-        stable = hook is None
+        stable = hook is None; stop, dec = 'iterations', np.nan
         for it in range(iters + 1):
             if report: report(it, c, chi2)
             self.log('    objective parts: ' + ' '.join(f'{k} {v:.1f}' for k, v in self.parts.items()) + f' prior {(c - cp) @ P @ (c - cp):.1f}')
-            if it == iters: break
+            if it == iters: stop = 'iterations'; break
             b = g - P @ (c - cp); dc = self.newton_step(F + P, b); dec = dc @ b          # Newton decrement
+            stop = 'decrement'
             if self.G:
                 self.log(f"    globals {np.round(c[self.K:], 5).tolist()} -> step {np.round(dc[self.K:], 5).tolist()} | Newton decrement {dec:.4g}")
                 Cg = inv_scaled(F + P)[self.K:, self.K:]; w_, V_ = np.linalg.eigh(Cg)
@@ -861,7 +897,7 @@ class Stage2:
                          + ' '.join(f'{n_} {v:+.2f}' for n_, v in zip(self.gnames, V_[:, -1]) if abs(v) > 0.05))
             if dec <= 0:                                       # not a descent direction: numerical failure, never convergence
                 self.log(f"    WARNING: Newton decrement {dec:.3g} <= 0 (curvature not numerically positive definite): stop")
-                break
+                stop = 'nonpositive decrement'; break
             ok = dec >= self.gn_tol
             if not ok: self.log(f"    converged (Newton decrement {dec:.3g} < {self.gn_tol:g})")
             else:
@@ -873,12 +909,18 @@ class Stage2:
                     if ob2 < obj: break
                     t /= 2
                 ok = ob2 < obj
-                if not ok: self.log("    no decrease down to t 1/64")
+                if not ok: self.log("    no decrease down to t 1/64"); stop = 'line search'
                 else: c, F, g, chi2, TR, obj = c2, F2, g2, chi22, TR2, ob2
             if not ok and stable: break
             if hook is not None:
                 TR, stable = hook(c, TR)
                 F, g, chi2, TR = acc(c, TR); obj = chi2 + (c - cp) @ P @ (c - cp)
+        if iters == 0:                                        # no step taken (e.g. the start's profiling): nothing to report
+            self.gn_status = dict(converged=False, reason='no iterations run', stop='none', newton_dec=np.nan, min_eig=np.nan,
+                                  min_eig_raw=np.nan, min_eig_mode='', min_eig_glob_weight=np.nan, min_eig_top='')
+            return c, F, chi2, TR
+        self.gn_status = st = gn_check(F + P, dec, self.gn_tol, self.K, stop, self.gnames)
+        self.log(f"    [gn] {'converged' if st['converged'] else 'NOT CONVERGED'}: {st['reason']}")
         return c, F, chi2, TR
 
     def newton_step(self, A, b):

@@ -54,7 +54,11 @@ implemented (the ICARUS fit is used there). The closure uses `T = 89 K`, where
 generator. `run_stage2.py`: the seven globals above, momentum by Laplace inside the fit
 (updated after every accepted field step), muons dropped whose stage-1 image chi2 exceeds the noise
 expectation by more than 7 sd (`--excess-sd`, data only) and, after the fit, those with chi2/dof
-above 3. `iterate.py` alternates stage 2 and a re-linearised stage 1 until the globals stop moving.
+above 3. A stage-2 fit counts as converged (`Stage2.gn_status`, `calib.stage2.gn_check`) only if it stopped on a
+Newton decrement below `gn_tol` with F + prior positive definite: the step floors the curvature, so its decrement
+stays positive on an indefinite system and the positive-definiteness test is the check. `iterate.py` alternates
+stage 2 and a re-linearised stage 1 until the stage-1 globals (lifetime, velocity, diffusions) each move by less
+than 1/3 sd and that stage 2 converged.
 
 Options kept but not default (still under study): several coarse-to-fine ladders per muon
 (`--ladders`), the charge-matched hit start (`--start hits --qstart-ux`), the end registration

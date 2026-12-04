@@ -44,6 +44,7 @@ def test_stage1_stage2_bake(tmp_path):
                  '--iters', '3', '--save', out2, '--bake', bake, '--bake-h', '20'], tmp)
     z = np.load(out2)
     assert len(z['gnames']) == 7 and np.all(np.isfinite(z['phi'])) and np.all(np.isfinite(z['c'])), log2[-2000:]
+    assert 'converged' in z.files and '[converged]' in log2           # the guard's status (either value: 3 iterations)
     m = np.load(bake)
     # two muons leave the field unconstrained: in a few corners the fit reverses it and drift lines do not reach the anode
     assert {'D', 'E', 'lo', 'step', 'v0'} <= set(m.files) and np.isfinite(m['D']).mean() > 0.9

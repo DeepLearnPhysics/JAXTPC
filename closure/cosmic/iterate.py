@@ -3,9 +3,11 @@
 Stage 2 runs on the current stage-1 outputs; the stage-1 simulator globals it returns (lifetime, velocity, diffusions;
 relative to the stage-1 linearisation point) re-linearise stage 1 (run_stage1 --fit-scale = previous scale x (1 + phi)),
 stage 1 reruns (Slurm array) and stage 2 runs again, from c = 0, phi = 0 (--warm: from the previous field and charge
-globals; gain and recombination are stage 2's own, they need no stage-1 rerun). Stops when every global moved by less than --tol x its sd: a
-stage-1 global by |phi| itself (it is the move of the linearisation point), a charge global by its change from the
-previous stage 2.
+globals; gain and recombination are stage 2's own, they need no stage-1 rerun). Converged when every stage-1 global
+moved by less than --tol x its sd (|phi| itself: the move of the linearisation point) and that stage 2 converged
+(run_stage2's convergence status). The charge globals (gain, alpha, beta) do not enter the test: they are not fed
+back, and their change from the previous stage 2 (logged) jitters by ~1 sd with the stage-1 re-runs. A stage 2 that
+did not converge never ends the loop; it continues to --max-outer.
 
   python3 iterate.py --name it300 --start-data 'out/s1_*.npy' --start-scale lifetime_us=0.9,velocity_cm_us=1.005 \\
       --ids-file ids300.txt --s1-args '--truth <truth.npz> <generator settings>' --s2-args '--truth <truth.npz>' \\
@@ -114,6 +116,13 @@ def globals_of(fn):
     return [str(n) for n in z['gnames']], z['phi'], np.sqrt(np.diag(z['cov_glob']))
 
 
+def s2_converged(fn):
+    """(converged, reason) of a stage-2 output (run_stage2's Stage2.gn_check status; a file without it: not converged)."""
+    z = np.load(fn)
+    if 'converged' not in z.files: return False, 'no convergence status in the file'
+    return bool(z['converged']), str(z['conv_reason'])
+
+
 STF = f'{OUT}/state.json'
 st = json.load(open(STF)) if os.path.exists(STF) else dict(k=0, data=args.start_data, scale=kv(args.start_scale), hist=[],
                                                            prev=args.s2_init or None, prev_is_init=bool(args.s2_init))
@@ -136,15 +145,20 @@ while True:
         for n, v, s in zip(names, phi, sd):
             moved[n] = abs(v) / s if n in S1_GLOB else (abs(v - pv[n]) / s if pv else float('inf'))
         eff = {n: st['scale'].get(n, 1.) * (1 + v) for n, v in zip(names, phi) if n in S1_GLOB}
+        s2c, s2why = s2_converged(s2out)
         st['hist'].append(dict(k=k, data=st['data'], scale=st['scale'], phi=dict(zip(names, phi.tolist())), sd=dict(zip(names, sd.tolist())),
-                               moved_over_sd=moved, scale_after=eff))
+                               moved_over_sd=moved, scale_after=eff, s2_converged=s2c, s2_reason=s2why))
         log(f'outer {k}: phi ' + ' '.join(f'{n} {v:+.5f}+-{s:.5f}' for n, v, s in zip(names, phi, sd)))
         log(f'outer {k}: moved / sd ' + ' '.join(f'{n} {m:.2f}' for n, m in moved.items())
             + ' | stage-1 globals now nominal x ' + ' '.join(f'{n} {v:.5f}' for n, v in eff.items()))
+        log(f"outer {k}: stage 2 {'converged' if s2c else 'NOT CONVERGED'}: {s2why}")
         st['prev'] = s2out; st['prev_is_init'] = False
-        if all(m < args.tol for m in moved.values()):
-            log(f'converged at outer iteration {k}: every global moved < {args.tol:.2f} sd'); st['converged'] = True
-            json.dump(st, open(STF, 'w'), indent=1); break
+        fed = [n for n in moved if n in S1_GLOB]               # the globals fed back into stage 1
+        if fed and all(moved[n] < args.tol for n in fed):
+            if s2c:
+                log(f'converged at outer iteration {k}: every stage-1 global ({", ".join(fed)}) moved < {args.tol:.2f} sd')
+                st['converged'] = True; json.dump(st, open(STF, 'w'), indent=1); break
+            log(f'outer {k}: stage-1 globals moved < {args.tol:.2f} sd but stage 2 did not converge: not declared converged')
         if k >= args.max_outer:
             log('maximum outer iterations reached'); json.dump(st, open(STF, 'w'), indent=1); break
         st['scale'] = eff; st['s1_pending'] = k + 1              # stage 1 at the new linearisation point

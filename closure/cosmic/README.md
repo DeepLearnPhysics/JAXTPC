@@ -9,7 +9,7 @@ log-normal momentum spectrum (`calib.muon`).
 |---|---|
 | `run_stage1.py` | generate muons through the truth, render their images with noise, fit each (`calib.stage1`) |
 | `run_stage2.py` | fit the field and the globals from stage-1 outputs (`calib.stage2`), compare with the truth, bake a map |
-| `iterate.py` | outer loop: stage 2, then stage 1 re-linearised at the fitted simulator globals, until the globals stop moving |
+| `iterate.py` | outer loop: stage 2, then stage 1 re-linearised at the fitted simulator globals, until those globals stop moving and stage 2 converged |
 | `s1.sh`, `s2.sh` | Slurm wrappers of the two stages |
 | `summaries.py` | stage-1 outputs to stage-2 inputs, cached next to each file (`<file>.sum7.npy`) |
 | `gen_ideal.py` | ideal stage-2 inputs straight from the generator (no image, no stage 1) |
@@ -43,7 +43,13 @@ fits ideal inputs straight from the generator (no stage 1, so only `--globals ga
   alpha, beta (`--globals`); each muon's momentum from its scattering, Laplace posterior updated
   after every accepted field step; a data-only cut of
   stage-1 fits whose image chi2 exceeds the noise expectation by more than 7 sd (`--excess-sd`);
-  after the fit, muons with chi2/dof > 3 dropped and the fit redone (`--chi2-cut`).
+  after the fit, muons with chi2/dof > 3 dropped and the fit redone (`--chi2-cut`). The fit reports
+  `[converged] yes` only if it stopped on a Newton decrement below `--gn-tol` with F + prior positive
+  definite (saved as `converged`, `conv_reason` in the `--save` file).
+- `iterate.py`: converged when lifetime, velocity and both diffusions (the globals fed back into stage 1)
+  each moved < `--tol` (1/3) sd and that stage 2 converged; gain, alpha, beta are not tested (they jitter
+  by ~1 sd between outer iterations with the stage-1 re-runs). Stage-1 tasks write `part_` files renamed
+  on a clean exit; tasks without output are resubmitted (`--s1-retries`, 3).
 - Not default, still under study: several coarse-to-fine ladders per muon, keeping the lowest image
   chi2 (`--ladders "20,7.5;7.5;"`); for near-isochronous muons, a second hit start on the
   charge-matched curve (`--start hits --qstart-ux 0.2`); an end registration scan after each node level
