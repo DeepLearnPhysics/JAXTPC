@@ -145,5 +145,14 @@ speed, which a change of pitch does not set. This is a scaling of a 3.72 mm
 calculation, not a field calculation for the new pitch: charge is exact, pulse shapes
 near pad edges are approximate.
 
+The loader checks the pitch against the table. The bins along one axis whose time
+integral is about one electron per electron are the ones inside the pad (5 for the
+shipped table), so the table was computed for twice that many bins per pixel. If
+`pixel_pitch` divided by the bin size (`response_pixel_bin`, or the table's own bin)
+is not that number, `load_pixel_response_kernel` raises `ValueError` and names the
+`response_pixel_bin` to set. Without the check, the shipped table at the cubic pitch
+read with its own 0.0372 cm bins (11.6 bins per pixel) collects about 0.7 of the
+deposited charge.
+
 For the full unit accounting and threshold semantics, see [units](units.md). For
 the readout-path differences, see [wire vs pixel](../detector/wire-vs-pixel.md).

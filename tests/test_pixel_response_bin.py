@@ -47,3 +47,28 @@ def test_cubic_pixel_and_wire_share_the_readout_window():
                  for c in ("cubic_pixel", "cubic_wireplane"))
     for f in ("num_time_steps", "time_step_us", "pre_window_us", "post_window_us"):
         assert getattr(pix, f) == getattr(wire, f), f
+
+
+def _load(pitch_cm, bin_cm=None):
+    return load_pixel_response_kernel(NPZ, num_s=2, time_spacing=DT,
+                                      pixel_pitch_cm=pitch_cm, pixel_bin_cm=bin_cm)
+
+
+@pytest.mark.parametrize("config", ["config/cubic_pixel_config.yaml",
+                                    "config/dune_ndlar_config.yaml"])
+def test_shipped_presets_pass_the_pitch_check(config):
+    vol = create_sim_config(generate_detector(config), total_pad=100).volumes[0]
+    _load(vol.pixel_pitch_cm, vol.pixel_response_bin_cm)
+
+
+def test_pitch_without_response_pixel_bin_raises():
+    # Cubic pitch (0.432 cm) read with the table's own 0.0372 cm bins: 11.6 bins.
+    with pytest.raises(ValueError, match=r"response_pixel_bin: 0\.0432 \(pitch / 10\)"):
+        _load(0.432)
+
+
+def test_pitch_of_twelve_table_bins_raises():
+    # An integer number of bins is not enough: the table is for 10 bins per pixel.
+    bin_cm = float(np.load(NPZ)["pixel_bin_size"])
+    with pytest.raises(ValueError, match="computed for 10 bins per pixel"):
+        _load(12 * bin_cm)

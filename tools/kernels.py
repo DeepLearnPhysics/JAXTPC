@@ -875,6 +875,38 @@ def pixel_response_units(npz_path, time_step_us):
             'pixel_response_src': src}
 
 
+def _check_pixel_pitch_matches_table(response, time_bin_us, bin_cm, pixel_pitch_cm,
+                                     bin_from_config):
+    """Raise ValueError if the pixel pitch is not the pitch the table was made for.
+
+    The table is indexed by distance from the pixel centre in bins of
+    ``bin_cm``. Along one axis, the bins whose time integral is about one
+    electron per electron are the ones inside the pad, so the table was
+    computed for twice that many bins per pixel (10 for the shipped table).
+    A pitch that is another number of bins reads the pad edge at the wrong
+    place and does not collect the deposited charge.
+    """
+    response = np.asarray(response)
+    collecting = response[:, 0, :].sum(axis=-1) * time_bin_us > 0.5
+    table_bins = 2 * int(collecting.sum())
+    source = ("readout.response_pixel_bin" if bin_from_config
+              else "the table's pixel_bin_size")
+    if table_bins == 0:
+        raise ValueError(
+            "pixel response table: no bin along the pixel axis collects the "
+            "charge (time integral > 0.5 electron per electron), so the pitch "
+            "it was computed for cannot be determined")
+    ratio = pixel_pitch_cm / bin_cm
+    if abs(ratio - table_bins) > 1e-3 * table_bins:
+        raise ValueError(
+            f"pixel pitch {pixel_pitch_cm} cm is {ratio:.3f} bins of {bin_cm} cm "
+            f"({source}), but the pixel response table was computed for "
+            f"{table_bins} bins per pixel, so the charge would not be collected "
+            f"correctly. Set readout.response_pixel_bin: {pixel_pitch_cm / table_bins:.6g} "
+            f"(pitch / {table_bins}) to apply the table at this pitch, or provide "
+            f"a response table computed for this pitch.")
+
+
 def load_pixel_response_kernel(npz_path, num_s=32, time_spacing=0.5,
                                 pixel_pitch_cm=0.4,
                                 max_sigma_trans_unitless=None,
@@ -915,6 +947,14 @@ def load_pixel_response_kernel(npz_path, num_s=32, time_spacing=0.5,
         the shipped table). Scales the transverse axes only; the time axis is
         unchanged. None uses the NPZ's value.
 
+    Raises
+    ------
+    ValueError
+        If ``pixel_pitch_cm`` divided by the bin size is not the number of
+        bins per pixel the table was computed for (twice the number of bins
+        along one axis whose time integral exceeds 0.5 electron per electron;
+        10 for the shipped table).
+
     Returns
     -------
     PixelResponseKernel
@@ -925,6 +965,8 @@ def load_pixel_response_kernel(npz_path, num_s=32, time_spacing=0.5,
     response = jnp.array(data['response'], dtype=jnp.float32)  # (Hpy, Hpz, Ht)
     npz_pixel_bin = float(data['pixel_bin_size'] if pixel_bin_cm is None else pixel_bin_cm)
     npz_time_bin = float(data['time_bin_size'])
+    _check_pixel_pitch_matches_table(data['response'], npz_time_bin, npz_pixel_bin,
+                                     pixel_pitch_cm, pixel_bin_cm is not None)
 
     # pixel_spacing: NPZ bin / pixel pitch (unitless ratio, like wire_spacing)
     # bins_per_pixel = 1 / pixel_spacing ≈ pixel_pitch / npz_bin
