@@ -47,3 +47,18 @@ def test_stage1_stage2_bake(tmp_path):
     m = np.load(bake)
     # two muons leave the field unconstrained: in a few corners the fit reverses it and drift lines do not reach the anode
     assert {'D', 'E', 'lo', 'step', 'v0'} <= set(m.files) and np.isfinite(m['D']).mean() > 0.9
+
+
+@pytest.mark.slow
+def test_stage1_reg_scan(tmp_path):
+    """run_stage1 --reg-scan (off by default) on one muon: runs, logs the scan at every node level, finite fit."""
+    tmp = str(tmp_path)
+    truth = os.path.join(tmp, 'truth.npz')
+    _run(['-c', f"from calib.truth import make_field; make_field({truth!r}, h=10.0)"], tmp)
+    out1 = os.path.join(tmp, 's1_0.npy')
+    log1 = _run(['run_stage1.py', '--muons', '1', '--truth', truth, '--nseg', '648', '--group', '12', '--node-cm', '10',
+                 '--coarse-cm', '20', '--iters', '3', '--iters-final', '3', '--reg-scan', '1', '--sens', '', '--out', out1], tmp)
+    R = np.load(out1, allow_pickle=True).item()
+    assert sorted(R) == [0], log1[-2000:]
+    assert log1.count('reg-scan: ends moved') == 2, log1[-2000:]
+    assert np.all(np.isfinite(R[0]['fit']['theta']))

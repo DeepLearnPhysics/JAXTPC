@@ -54,6 +54,10 @@ ap.add_argument('--hit-thr', type=float, default=5.0, help='--start hits: pixel 
 ap.add_argument('--end-scan', action=argparse.BooleanOptionalAction, default=True, help='--start hits: place the ends by a 1D image-chi2 scan')
 ap.add_argument('--qstart-ux', type=float, default=0.0, help='--start hits: for |direction x| below this, also build the start on the '
                 'charge-matched curve (calib.hitinit init=charge) and keep the lower start image chi2 (0: off)')
+ap.add_argument('--reg-scan', type=float, default=0.0, help='after each node-spacing stage: scan both ends along the track over '
+                '+-this many charge groups (steps of half a group), the group charges re-gridded so each keeps its physical position '
+                '(the move LM cannot make: end + every charge together), keep the minimum of image chi2 + charge prior; '
+                'after the last stage, refit if an end moved. 0: off')
 ap.add_argument('--taps-tol', type=float, default=1e-3, help='precision kernel truncation')
 ap.add_argument('--cap-patches', type=int, default=135, help='Stage1 cap_patches: pixel table size per plane, in response patches')
 ap.add_argument('--dch', type=int, default=32)
@@ -260,6 +264,80 @@ def pulls(mu, f):
     return dict(trans_res=r0, trans_sd=sd, chi_trans=chi_t, ndof_trans=int(keep.sum()), zA=zA, zB=zB, cum_res=rc, cum_z=zc)
 
 
+def regrid_q(pos_old, q_old, pos_new, m):
+    """group charges for deposits at pos_new that keep the charge in place: each new deposit takes the charge of the group
+    of the nearest old deposit (m past the old ends); a new group is the mean over its deposits."""
+    from scipy.spatial import cKDTree
+    d, j = cKDTree(pos_old).query(pos_new)
+    step = np.median(np.linalg.norm(np.diff(pos_old, axis=0), axis=1))
+    qd = np.asarray(q_old, float)[j // GRP]; qd[((j == 0) | (j == len(pos_old) - 1)) & (d > step)] = m
+    return qd.reshape(NG, GRP).mean(1)
+
+
+def inplace(t_old, pos_old, A, B, cv, m):
+    """theta with new ends A, B whose curve stays where the old one was (deposits pos_old): node offsets least-squares
+    fitted to the old deposits between the new ends (frame e1, e2 of cv), group charges kept in place (regrid_q)."""
+    NN, P = cv['NN'], cv['P']; d = B - A; tk = (pos_old - A) @ d / (d @ d); k = (tk > 0) & (tk < 1)
+    E = np.asarray(cv['data'][2], float); rel = (pos_old[k] - A - tk[k, None] * d) @ E.T
+    SMk = spline_matrix(cv['tn'], tk[k])[:, 1:-1]; off = np.linalg.lstsq(SMk, rel, rcond=None)[0]
+    t = np.asarray(t_old, float).copy(); t[0:3], t[3:6], t[6:6 + 2 * NN] = A, B, off.ravel()
+    pad = jnp.asarray(np.concatenate([t, np.zeros(cv['Pb'] - P)]), jnp.float32)
+    pos = np.asarray(S1._segs(pad, *cv['data'])[0], float)
+    t[6 + 2 * NN:P] = regrid_q(pos_old, t_old[6 + 2 * NN:P], pos, m)
+    return t, pos
+
+
+def solve_q(t, cv, KO, L_cm, iters=2):
+    """re-solve the group charges (and their prior mean m) at fixed geometry: the image is linear in the charges, so a
+    Newton step on the (charges, m) block of image chi2 + charge prior; returns (theta, m)."""
+    NN, P = cv['NN'], cv['P']; iq = slice(6 + 2 * NN, P); t = np.asarray(t, float).copy(); m = float(t[iq].mean())
+    sr = np.sqrt(S1.kappa / (GRP * L_cm / (NSEG - 1)))
+    pad = lambda t_: jnp.asarray(np.concatenate([t_, np.zeros(cv['Pb'] - P)]), jnp.float32)
+    for _ in range(iters):
+        G, g, _, _ = S1._ne(pad(t), cv['data'], KO); G = np.asarray(G, np.float64)[iq, iq]; g = np.asarray(g, np.float64)[iq]
+        sg = sr * m; r = (t[iq] - m) / sg; Jm = -np.ones(NG) / sg
+        H = np.zeros((NG + 1, NG + 1)); H[:NG, :NG] = G + np.eye(NG) / sg ** 2; H[:NG, -1] = H[-1, :NG] = Jm / sg; H[-1, -1] = Jm @ Jm
+        b = np.concatenate([g + r / sg, [Jm @ r]]); st = -np.linalg.solve(H, b)
+        t[iq] += st[:NG]; m += st[-1]
+    return t, m
+
+
+def reg_scan(f, obs, L_cm, KO=None, tag=''):
+    """the along-track registration scan (--reg-scan) at fit f: move each end along the track over +-args.reg_scan groups
+    (half-group steps; A first with B fixed, then B at the best A) with the curve kept where it is (node offsets refitted
+    to the old deposits) and the charges kept in place, the charges then re-solved at that geometry; keep the lowest
+    image chi2 + charge prior. Returns (A, B, charges, deposit positions, moved?)."""
+    NN = f['NN']; cv = S1.curve_nn(NN, f['e1'], f['e2']); P, data = cv['P'], cv['data']; iq = slice(6 + 2 * NN, P)
+    pad = lambda t: jnp.asarray(np.concatenate([t, np.zeros(cv['Pb'] - P)]), jnp.float32)
+    if KO is None: KO = tuple(jnp.asarray(noise.apply_K(np.asarray(o, np.float64), pl), jnp.float32) for pl, o in enumerate(obs))
+    th0 = np.asarray(f['theta'], float); sr = np.sqrt(S1.kappa / (GRP * L_cm / (NSEG - 1)))
+    A, B = th0[:3], th0[3:6]; u = (B - A) / np.linalg.norm(B - A)
+    pos0 = np.asarray(S1._segs(pad(th0), *data)[0], float); gl = np.linalg.norm(np.diff(pos0, axis=0), axis=1).sum() / NG
+
+    def cost(t):
+        q = t[iq]; m = q.mean()
+        return float(np.sum(np.asarray(S1._lo(pad(t), data, KO)[0], np.float64))) + float(np.sum(((q - m) / (sr * m)) ** 2))
+
+    def at(dA, dB):
+        t, pos = inplace(th0, pos0, A + dA * gl * u, B + dB * gl * u, cv, th0[iq].mean())
+        c = cost(t); ts, _ = solve_q(t, cv, KO, L_cm); cs = cost(ts)
+        return (cs, ts, pos) if cs < c else (c, t, pos)
+    grid = np.arange(-args.reg_scan, args.reg_scan + 1e-9, 0.5)
+    C0 = cost(th0); best = (C0, th0, pos0, 0., 0.)
+    for dA in grid:
+        if dA == 0: continue
+        c, t, pos = at(dA, 0.)
+        if c < best[0]: best = (c, t, pos, dA, 0.)
+    dA = best[3]
+    for dB in grid:
+        if dB == 0: continue
+        c, t, pos = at(dA, dB)
+        if c < best[0]: best = (c, t, pos, dA, dB)
+    c, t, pos, dA, dB = best; moved = dA != 0 or dB != 0
+    log(f'  {tag} reg-scan: ends moved A {dA:+.1f} B {dB:+.1f} groups ({dA * gl:+.2f} / {dB * gl:+.2f} mm); image+prior {C0:.1f} -> {c:.1f} ({c - C0:+.1f})')
+    return t[0:3], t[3:6], t[iq], pos, moved
+
+
 RES = {}
 for i in (args.ids if args.ids else range(args.first, args.first + args.muons)):
     t0 = time.time()
@@ -318,6 +396,10 @@ for i in (args.ids if args.ids else range(args.first, args.first + args.muons)):
                     f = S1.fit(obs, A0, B0, L0, pts, q_, m_, tag=f'muon {i} [{nc:g} cm]' if len(levels) > 1 else f'muon {i}',
                                off_jitter=jit_ if k == 0 else None)
                     th = f['theta']; A0, B0 = th[:3], th[3:6]; q_, m_ = th[6 + 2 * f['NN']:], f['m']; pts = f['pos_fit']
+                    if args.reg_scan > 0:
+                        A0, B0, q_, pts, mv = reg_scan(f, obs, L0, tag=f'muon {i} [{nc:g} cm]')
+                        if mv and k == len(levels) - 1:     # the last stage: refit from the registered state
+                            f = S1.fit(obs, A0, B0, L0, pts, q_, m_, tag=f'muon {i} [{nc:g} cm, registered]')
                 f['ladder'] = ','.join(f'{v:g}' for v in levels)
                 if nfit > 1: log(f'  muon {i}: start {js} ladder {f["ladder"]} final image chi2 {f["chi2_img"]:.1f}')
                 if best is None or f['chi2_img'] < best['chi2_img']: best = f

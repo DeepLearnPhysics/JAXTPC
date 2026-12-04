@@ -46,12 +46,16 @@ fits ideal inputs straight from the generator (no stage 1, so only `--globals ga
   after the fit, muons with chi2/dof > 3 dropped and the fit redone (`--chi2-cut`).
 - Not default, still under study: several coarse-to-fine ladders per muon, keeping the lowest image
   chi2 (`--ladders "20,7.5;7.5;"`); for near-isochronous muons, a second hit start on the
-  charge-matched curve (`--start hits --qstart-ux 0.2`).
+  charge-matched curve (`--start hits --qstart-ux 0.2`); an end registration scan after each node level
+  (`--reg-scan 2`: each end moved along the track over +-2 charge groups with the curve and charges kept
+  in place, charges re-solved, lowest image chi2 + charge prior kept; refit after the last level if an end moved).
 
 ## Known limitations
 
 - One drift volume; CRT ends known to 4 cm; noise and response as simulated (no mis-modelling).
 - Stage 1 started at the truth still ends in a local minimum (image chi2 above the true deposits')
   for some muons; these bias the momentum estimate. `--ladders` repairs most of them at a higher
-  stage-1 cost.
+  stage-1 cost. The charges are tied to the deposit index between the ends, so an end that slides
+  along the track drags every charge with it; `--reg-scan 2` makes that move (on the s2-fast branch it
+  left 45 of 116 failed fits failed vs 99 without it, 0 of 100 controls broken, at 3-4x the stage-1 time).
 - The truth-free start misses the truth-start minimum more often, mostly at the ends.

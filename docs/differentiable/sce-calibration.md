@@ -57,4 +57,5 @@ expectation by more than 7 sd (`--excess-sd`, data only) and, after the fit, tho
 above 3. `iterate.py` alternates stage 2 and a re-linearised stage 1 until the globals stop moving.
 
 Options kept but not default (still under study): several coarse-to-fine ladders per muon
-(`--ladders`), the charge-matched hit start (`--start hits --qstart-ux`).
+(`--ladders`), the charge-matched hit start (`--start hits --qstart-ux`), the end registration
+scan (`--reg-scan`).
