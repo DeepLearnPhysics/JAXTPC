@@ -298,7 +298,8 @@ N = len(S2.mu)
 a68, amax = err(c)
 dof = sum(S2.dof(m) for m in S2.mu) - K
 GS = S2.gn_status or {}                                # the final field/globals fit's convergence (Stage2.gn_check)
-log(f"[converged] {'yes' if GS.get('converged') else 'NO'}: {GS.get('reason', 'no fit')}")
+log(f"[converged] {'yes' if GS.get('converged') else 'NO'}: {GS.get('reason', 'no fit')}"
+    + (f" | WARNING: {GS['warning']}" if GS.get('warning') else ''))
 log(f"== N={N}: achieved p68 {a68:.2f} mm (max {amax:.1f}) | CRLB p68 {crlb(inv_scaled(Fp)):.2f} mm | "
     f"floor p68 {err(C_FLOOR)[0]:.2f} | chi2 {sum(p_ * S2.dof(m) for p_, m in zip(S2.pm, S2.mu)):.0f} vs dof ~{dof}")
 if S2.G:
@@ -317,9 +318,9 @@ log(f"[time] load + summaries {TM['load']:.0f} s | Stage2 prepare {TM['prepare']
     f"field/globals fits (incl. the cut) {time.time() - _T2 - TM['mom']:.0f} s | total {time.time() - _T[0]:.0f} s")
 if args.save: np.savez(args.save, C_FLOOR=C_FLOOR, pot_deg=args.pot_deg, c=c[:K], phi=c[K:], gnames=np.array(S2.gnames),
                        cov_glob=COV_G if S2.G else np.zeros((0, 0)),
-                       converged=bool(GS.get('converged', False)), conv_reason=str(GS.get('reason', '')), conv_stop=str(GS.get('stop', '')),
+                       converged=bool(GS.get('converged', False)), conv_reason=str(GS.get('reason', '')),
+                       conv_warning=str(GS.get('warning', '')), conv_stop=str(GS.get('stop', '')),
                        newton_dec=float(GS.get('newton_dec', np.nan)), min_eig=float(GS.get('min_eig', np.nan)),
-                       min_eig_raw=float(GS.get('min_eig_raw', np.nan)), min_eig_mode=str(GS.get('min_eig_mode', '')),
-                       min_eig_glob_weight=float(GS.get('min_eig_glob_weight', np.nan)),
+                       n_floor_field=int(GS.get('n_floor_field', 0)), schur_min_eig=float(GS.get('schur_min_eig', np.nan)),
                        l_fit=np.array([t[2] for t in TR]), **DIAG)
 if args.bake: do_bake(c[:K])                           # the field only (c also holds the globals)

@@ -1,15 +1,16 @@
-"""calib.stage2 convergence guard: Stage2.gn on a synthetic quadratic objective (no field model, no JIT).
+"""calib.stage2 convergence status: Stage2.gn on synthetic quadratic objectives (no field model, no JIT).
 
 chi2(c) = (c - c*)' A (c - c*), so accumulate returns F = A, g = -A (c - c*) (gn's convention: step newton_step(F + P,
-g - P c)). The step floors the Jacobi-scaled curvature (EIG_FLOOR), so its decrement stays positive on an indefinite
-system: a PD system must stop converged; an indefinite one must be flagged NOT converged by the PD test on F + prior,
-with the negative eigenvalue's mode named (field vs globals).
+g - P c)). The status (gn_check) is judged in the step's own system (Jacobi-scaled, curvature floored at EIG_FLOOR):
+converged iff the decrement fell below gn_tol and the globals' Schur block is well conditioned. A field mode below the
+floor is a warning whatever its sign (its sign is float32 noise); a global combination below the floor blocks.
 """
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
-from calib.stage2 import Stage2, gn_check
+from calib.stage2 import EIG_FLOOR, Stage2, gn_check
 
 
 def _stub(A, cstar, K, G, gn_tol=1.0):
@@ -27,6 +28,13 @@ def _stub(A, cstar, K, G, gn_tol=1.0):
     return S
 
 
+def _pair(n, i, eps):
+    """identity with coordinates i, i+1 nearly collinear: their Jacobi-scaled block [[1, 1-eps], [1-eps, 1]] has the
+    eigenvalue eps (a near-null mode, the same in scaled and raw form; eps < 0: indefinite)."""
+    A = np.eye(n) * np.arange(3, 3 + n); A[i, i] = A[i + 1, i + 1] = 1.; A[i, i + 1] = A[i + 1, i] = 1 - eps
+    return A
+
+
 def _rot(n, seed):
     Q, _ = np.linalg.qr(np.random.RandomState(seed).standard_normal((n, n)))
     return Q
@@ -38,33 +46,41 @@ def test_pd_system_converges():
     S = _stub(A, cstar, K, G)
     c, F, chi2, TR = S.gn(np.zeros(K + G), [None] * 3, 20)
     st = S.gn_status
-    assert st['converged'], st
-    assert st['stop'] == 'decrement' and 0 <= st['newton_dec'] < 1.0 and st['min_eig'] > 0
+    assert st['converged'] and not st['warning'], st
+    assert st['stop'] == 'decrement' and 0 <= st['newton_dec'] < 1.0 and st['schur_min_eig'] > EIG_FLOOR
     assert np.allclose(c, cstar, atol=1e-6)
 
 
-def test_indefinite_field_mode_not_converged():
+@pytest.mark.parametrize('sign', [1, -1])
+def test_near_null_field_mode_warns_but_converges(sign):
+    """an unconstrained field direction at +-3e-7 (below the floor; the sign is noise): the same verdict for both signs."""
     K, G = 6, 2
-    ev = np.array([-2.0, 3, 4, 5, 6, 7, 8, 9])                 # the negative mode on field coefficient 0 only
-    A = np.diag(ev); cstar = np.zeros(K + G); c0 = np.zeros(K + G); c0[0] = 5.0   # gradient along the negative mode
+    A = _pair(K + G, 0, sign * 3e-7); cstar = np.zeros(K + G)
     S = _stub(A, cstar, K, G)
-    S.gn(c0, [None] * 3, 20)
+    S.gn(1e-3 * np.r_[0., 0., np.ones(K + G - 2)], [None] * 3, 20)
     st = S.gn_status
-    assert not st['converged'], st
-    assert st['min_eig'] < 0 and st['min_eig_mode'] == 'field' and st['min_eig_top'] == 'c0'
-    assert 'not positive definite' in st['reason']
+    assert st['converged'], st
+    assert st['n_floor_field'] == 1 and ('c0' in st['warning'] or 'c1' in st['warning'])
 
 
-def test_indefinite_with_small_positive_decrement_not_converged_globals_mode():
+@pytest.mark.parametrize('sign', [1, -1])
+def test_global_below_floor_blocks(sign):
+    """a global combination with relative curvature below the floor is undetermined: not converged, either sign."""
     K, G = 6, 2
-    ev = np.array([3.0, 4, 5, 6, 7, 8, 9, -1e-3])              # negative mode on the last global; the start has no
-    A = np.diag(ev); cstar = np.zeros(K + G)                    # gradient along it, so the decrement is ~0 >= 0
+    A = _pair(K + G, K, sign * 3e-7); cstar = np.zeros(K + G)
     S = _stub(A, cstar, K, G)
-    S.gn(np.zeros(K + G) + 1e-4 * np.r_[np.ones(K + G - 1), 0.], [None] * 3, 20)
+    S.gn(1e-4 * np.r_[np.ones(K), 0., 0.], [None] * 3, 20)
     st = S.gn_status
     assert st['stop'] == 'decrement' and 0 <= st['newton_dec'] < 1.0, st
-    assert not st['converged'] and 'not positive definite' in st['reason']
-    assert st['min_eig_mode'] == 'globals' and st['min_eig_top'] == 'g1'
+    assert not st['converged'] and 'Schur' in st['reason'] and st['schur_top'] in ('g0', 'g1')
+
+
+def test_degenerate_global_pair_blocks():
+    """two globals that only their sum is measured: the Schur block is singular although each diagonal is large."""
+    K, G = 4, 2
+    A = np.diag([3.0, 4, 5, 6, 0, 0]); A[4:, 4:] = 10 * np.ones((2, 2)); A[4:, 4:] += 1e-9 * np.eye(2)
+    st = gn_check(A, 0.1, 1.0, K, gnames=['gain', 'alpha'])
+    assert not st['converged'] and st['schur_min_eig'] < EIG_FLOOR
 
 
 def test_iteration_limit_not_converged():
@@ -77,12 +93,32 @@ def test_iteration_limit_not_converged():
     assert not S.gn_status['converged'] and S.gn_status['stop'] == 'iterations'
 
 
+def test_hook_path_stops_only_when_stable():
+    """with a hook (the momentum update), a small decrement does not stop the fit until the hook reports stable."""
+    K, G = 6, 2; Q = _rot(K + G, 2)
+    A = Q @ np.diag(np.linspace(1, 50, K + G)) @ Q.T; cstar = np.arange(K + G, dtype=float)
+    S = _stub(A, cstar, K, G); calls = []
+
+    def hook(c, TR):
+        calls.append(1); return TR, len(calls) >= 3
+    S.gn(np.zeros(K + G), [None] * 3, 20, hook=hook)
+    assert len(calls) == 3 and S.gn_status['converged'], (calls, S.gn_status)
+    calls.clear()
+    S.gn(np.zeros(K + G), [None] * 3, 2, hook=lambda c, TR: (calls.append(1) or TR, False))   # never stable
+    assert not S.gn_status['converged'] and S.gn_status['stop'] == 'iterations'
+
+
 def test_gn_check_direct():
     A = np.diag([1.0, 2.0, 3.0])
     assert gn_check(A, 0.5, 1.0, 2)['converged']
-    assert not gn_check(A, -0.5, 1.0, 2)['converged']                  # PD but negative decrement
+    assert not gn_check(A, -0.5, 1.0, 2)['converged']                  # negative decrement
+    assert not gn_check(A, np.nan, 1.0, 2)['converged']
     assert not gn_check(A, 0.5, 1.0, 2, stop='iterations')['converged']
-    assert not gn_check(A, 0.5, 1.0, 2, stop='nonpositive decrement')['converged']
-    assert not gn_check(np.diag([1.0, -2.0, 3.0]), 0.5, 1.0, 2)['converged']
-    # Jacobi scaling: a badly scaled PD matrix stays PD
-    assert gn_check(np.diag([1e-8, 1e8, 1.0]), 0.1, 1.0, 2)['converged']
+    assert not gn_check(A, 0.5, 1.0, 2, stop='no descent')['converged']
+    for s in (1, -1):                                                  # the review's case: same verdict for +-3e-7
+        assert not gn_check(_pair(4, 2, s * 3e-7), 0.5, 1.0, 2)['converged']                # a global pair
+        st = gn_check(_pair(4, 0, s * 3e-7), 0.5, 1.0, 2)                                   # a field pair
+        assert st['converged'] and st['n_floor_field'] == 1
+    assert not gn_check(np.diag([1.0, 2.0, -3.0]), 0.5, 1.0, 2)['converged']   # a negative global curvature
+    assert gn_check(np.diag([1e-8, 1e8, 1.0]), 0.1, 1.0, 2)['converged']   # Jacobi scaling: badly scaled PD stays PD
+    assert gn_check(np.diag([1.0, 2.0]), 0.1, 1.0, 2)['schur_min_eig'] == np.inf   # no globals

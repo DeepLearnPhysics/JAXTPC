@@ -317,32 +317,45 @@ def make_kernel(charge, G=0):
 def gn_check(A, dec, gn_tol, K, stop='decrement', gnames=()):
     """Convergence status of a Gauss-Newton stop. A = F + prior (the curvature the step was solved with), dec = the last
     Newton decrement, K = the number of field coefficients (the rest are globals), stop = why the loop ended ('decrement':
-    dec < gn_tol; 'line search': no decrease down to t 1/64; 'iterations': the limit; 'nonpositive decrement').
-    Converged only if stop == 'decrement', 0 <= dec < gn_tol and A is positive definite. The step (Stage2.newton_step)
-    floors the curvature at EIG_FLOOR, so its decrement stays positive on an indefinite A: the PD test on A itself is
-    the check. It is on the Jacobi-scaled A in float64 (eigh): its smallest eigenvalue, the mode's weight on the globals
-    (|v[K:]|^2) and its largest entry name it 'field' or 'globals'.
-    Returns a dict: converged, reason, stop, newton_dec, min_eig (Jacobi-scaled), min_eig_raw, min_eig_mode,
-    min_eig_glob_weight, min_eig_top."""
-    A = np.asarray(A, np.float64); A = 0.5 * (A + A.T)
+    dec < gn_tol; 'line search': no decrease down to t 1/64; 'iterations': the limit; 'no descent': a non-positive or
+    non-finite decrement).
+    The test lives in the system the step is solved in (Stage2.newton_step): Jacobi-scaled A in float64, curvature
+    eigenvalues below EIG_FLOOR treated as the floor. Converged iff stop == 'decrement', 0 <= dec < gn_tol and the globals'
+    Schur block is well conditioned: S = A_gg - A_gf A_ff^-1 A_fg of the scaled A (A_ff's eigenvalues floored, as in the
+    step), rescaled by its own diagonal, with smallest eigenvalue >= EIG_FLOOR (a global combination with relative
+    curvature below the floor is undetermined). Scaled eigenvalues of A below the floor whose mode lies mostly on the field (globals weight
+    |v[K:]|^2 <= 0.5: e.g. an unconstrained corner of the field with few muons; its sign there is float32 noise) do not
+    block convergence: they are reported in `warning`.
+    Returns a dict: converged, reason, warning, stop, newton_dec, min_eig (scaled A), n_floor_field (field modes below
+    the floor), schur_min_eig (rescaled globals Schur block; inf without globals), schur_top (its weakest global)."""
+    A = np.asarray(A, np.float64); A = 0.5 * (A + A.T); n = len(A)
     d = np.sqrt(np.abs(np.diag(A))); d = np.where(d > 0, d, 1.)
-    ev, V = np.linalg.eigh(A / np.outer(d, d)); v = V[:, 0]
-    wg = float(np.sum(v[K:] ** 2)); top = int(np.argmax(np.abs(v)))
-    topn = (f'c{top}' if top < K else (list(gnames)[top - K] if len(gnames) > top - K else f'g{top - K}'))
-    evr = float(np.linalg.eigvalsh(A)[0])
-    mode = 'globals' if wg > 0.5 else 'field'
-    pd = bool(ev[0] > 0)
+    ev, V = np.linalg.eigh(A / np.outer(d, d))
+    lo = ev < EIG_FLOOR; wg = np.sum(V[K:] ** 2, 0)
+    fl = lo & (wg <= 0.5)                                     # near-null field modes
+    names = list(gnames) + [f'g{j}' for j in range(len(gnames), n - K)]
+    sch, stop_g = np.inf, ''
+    if n > K:                                                 # S = A_gg - A_gf A_ff^-1 A_fg (scaled; A_ff's floor as the step's)
+        As = A / np.outer(d, d); wf, Uf = np.linalg.eigh(As[:K, :K])
+        X = Uf.T @ As[:K, K:]; S = As[K:, K:] - X.T @ (X / np.maximum(wf, EIG_FLOOR)[:, None]); S = 0.5 * (S + S.T)
+        s_ = np.sqrt(np.abs(np.diag(S))); s_ = np.where(s_ > 0, s_, 1.)
+        w_, U_ = np.linalg.eigh(S / np.outer(s_, s_)); sch = float(w_[0]); stop_g = names[int(np.argmax(np.abs(U_[:, 0])))]
+    schur_ok = sch >= EIG_FLOOR
     why = []
     if stop == 'iterations': why.append('iteration limit reached')
     if stop == 'line search': why.append('line search found no decrease')
-    if np.isfinite(dec) and dec < 0 and stop != 'nonpositive decrement': why.append(f'negative Newton decrement {dec:.4g}')
-    if stop == 'nonpositive decrement': why.append(f'Newton decrement {dec:.4g} <= 0')
-    if not pd: why.append(f'F + prior not positive definite: min Jacobi-scaled eigenvalue {ev[0]:.3g} (raw {evr:.3g}), '
-                          f'{mode} mode (globals weight {wg:.2g}, largest entry {topn})')
-    conv = stop == 'decrement' and np.isfinite(dec) and 0 <= dec < gn_tol and pd
-    if conv: why = [f'Newton decrement {dec:.4g} < {gn_tol:g}, F + prior PD (min Jacobi-scaled eigenvalue {ev[0]:.3g})']
-    return dict(converged=bool(conv), reason='; '.join(why), stop=stop, newton_dec=float(dec), min_eig=float(ev[0]),
-                min_eig_raw=evr, min_eig_mode=mode, min_eig_glob_weight=wg, min_eig_top=topn)
+    if stop == 'no descent': why.append(f'Newton decrement {dec:.4g} not positive')
+    if not schur_ok: why.append(f'globals Schur block ill-conditioned: min rescaled eigenvalue {sch:.3g} < {EIG_FLOOR:g} '
+                                f'(weakest: {stop_g})')
+    conv = stop == 'decrement' and bool(np.isfinite(dec)) and 0 <= dec < gn_tol and schur_ok
+    if conv: why = [f'Newton decrement {dec:.4g} < {gn_tol:g}, globals Schur block well conditioned (min {sch:.3g})']
+    warn = ''
+    if fl.any():
+        j = int(np.where(fl)[0][0]); top = int(np.argmax(np.abs(V[:, j])))
+        warn = (f'{int(fl.sum())} field mode(s) below the curvature floor {EIG_FLOOR:g} (min scaled eigenvalue {ev[j]:.3g}, '
+                f'largest entry ' + (f'c{top}' if top < K else names[top - K]) + '): undetermined by the data and the prior')
+    return dict(converged=bool(conv), reason='; '.join(why), warning=warn, stop=stop, newton_dec=float(dec),
+                min_eig=float(ev[0]), n_floor_field=int(fl.sum()), schur_min_eig=sch, schur_top=stop_g)
 
 
 class Stage2:
@@ -895,9 +908,9 @@ class Stage2:
                 Cg = inv_scaled(F + P)[self.K:, self.K:]; w_, V_ = np.linalg.eigh(Cg)
                 self.log(f"    globals marginal sd {np.sqrt(np.clip(np.diag(Cg), 0, None)).round(5).tolist()} | weakest combination sd {np.sqrt(max(w_[-1], 0)):.3g}: "
                          + ' '.join(f'{n_} {v:+.2f}' for n_, v in zip(self.gnames, V_[:, -1]) if abs(v) > 0.05))
-            if dec <= 0:                                       # not a descent direction: numerical failure, never convergence
-                self.log(f"    WARNING: Newton decrement {dec:.3g} <= 0 (curvature not numerically positive definite): stop")
-                stop = 'nonpositive decrement'; break
+            if not np.isfinite(dec) or dec <= 0:               # not a descent direction: numerical failure, never convergence
+                self.log(f"    WARNING: Newton decrement {dec:.3g} not positive: stop")
+                stop = 'no descent'; break
             ok = dec >= self.gn_tol
             if not ok: self.log(f"    converged (Newton decrement {dec:.3g} < {self.gn_tol:g})")
             else:
@@ -916,11 +929,12 @@ class Stage2:
                 TR, stable = hook(c, TR)
                 F, g, chi2, TR = acc(c, TR); obj = chi2 + (c - cp) @ P @ (c - cp)
         if iters == 0:                                        # no step taken (e.g. the start's profiling): nothing to report
-            self.gn_status = dict(converged=False, reason='no iterations run', stop='none', newton_dec=np.nan, min_eig=np.nan,
-                                  min_eig_raw=np.nan, min_eig_mode='', min_eig_glob_weight=np.nan, min_eig_top='')
+            self.gn_status = dict(converged=False, reason='no iterations run', warning='', stop='none', newton_dec=np.nan,
+                                  min_eig=np.nan, n_floor_field=0, schur_min_eig=np.nan, schur_top='')
             return c, F, chi2, TR
         self.gn_status = st = gn_check(F + P, dec, self.gn_tol, self.K, stop, self.gnames)
         self.log(f"    [gn] {'converged' if st['converged'] else 'NOT CONVERGED'}: {st['reason']}")
+        if st['warning']: self.log(f"    [gn] WARNING: {st['warning']}")
         return c, F, chi2, TR
 
     def newton_step(self, A, b):
