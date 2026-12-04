@@ -49,7 +49,8 @@ fits ideal inputs straight from the generator (no stage 1, so only `--globals ga
 - `iterate.py`: converged when lifetime, velocity and both diffusions (the globals fed back into stage 1)
   each moved < `--tol` (1/3) sd and that stage 2 converged; gain, alpha, beta are not tested (they jitter
   by ~1 sd between outer iterations with the stage-1 re-runs). Stage-1 tasks write `part_` files renamed
-  on a clean exit; tasks without output are resubmitted (`--s1-retries`, 3).
+  on a clean exit; tasks without output are resubmitted (`--s1-retries`, 3). `--start-s1` runs the
+  iteration-0 stage 1 at `--start-scale` instead of reading `--start-data`.
 - Not default, still under study: several coarse-to-fine ladders per muon, keeping the lowest image
   chi2 (`--ladders "20,7.5;7.5;"`); for near-isochronous muons, a second hit start on the
   charge-matched curve (`--start hits --qstart-ux 0.2`); an end registration scan after each node level

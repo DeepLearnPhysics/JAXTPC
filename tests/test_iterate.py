@@ -5,6 +5,7 @@ the charge globals (gain, alpha, beta) do not enter the test.
 """
 import json
 import os
+import shlex
 import subprocess
 import sys
 
@@ -48,3 +49,14 @@ def test_stage1_task_script_renames_on_clean_exit(tmp_path):
     st, log = _iterate(str(tmp_path), [1, 1, 1, 1, 0, 0, 0], True)
     assert '--out ' + os.path.join(str(tmp_path), 'out', 'part_s1it1_$ID.npy') in log
     assert 'mv ' + os.path.join(str(tmp_path), 'out', 'part_s1it1_$ID.npy') + ' ' + os.path.join(str(tmp_path), 'out', 's1it1_$ID.npy') in log
+
+
+def test_start_s1(tmp_path):
+    """--start-s1: the iteration-0 stage 1 runs at --start-scale into s1it0_*, and stage 2 reads it."""
+    out = os.path.join(str(tmp_path), 'out')
+    r = subprocess.run([sys.executable, 'iterate.py', '--name', 't', '--start-s1', '--start-scale', 'lifetime_us=0.7,velocity_cm_us=0.97',
+                        '--n-muons', '40', '--s1-res', '-p x', '--s2-res', '-p y', '--out-dir', out,
+                        '--log-dir', os.path.join(str(tmp_path), 'logs'), '--dry'], cwd=COSMIC, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert '--fit-scale lifetime_us=0.7,velocity_cm_us=0.97' in r.stdout and 'part_s1it0_$ID.npy' in r.stdout
+    assert "--inputs " + shlex.quote(os.path.join(out, 's1it0_*.npy')) in r.stdout

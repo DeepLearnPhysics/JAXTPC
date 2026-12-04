@@ -161,7 +161,7 @@ Fitting hooks (`docs/differentiable/gauss-newton.md`) on small `test_sce.sce_cfg
 | test_stage2_mcs.py | 3 | the scattering factor reproduces `muon.mcs_cov`; (slow) the Laplace momentum posterior (`ev_newton`) vs the dense posterior of the same evidence; the one-trace evidence == the full system, and its derivatives |
 | test_stage2_marginal.py | 1 | (slow) the field gradient of the Laplace marginal's log det vs finite differences |
 | test_stage2_convergence.py | 5 | `Stage2.gn` convergence status (`gn_check`) on synthetic quadratics: a PD system converges; an indefinite one (field or globals mode, named) is NOT converged although the floored step's decrement stays positive; the iteration limit and zero iterations are not converged |
-| test_iterate.py | 5 | `closure/cosmic/iterate.py --dry` on a hand-made stage-2 output: converged only when the four stage-1 globals moved < 1/3 sd and stage 2 converged (charge globals ignored; a missing status is not converged); stage-1 task scripts write `part_` files renamed on exit |
+| test_iterate.py | 6 | `closure/cosmic/iterate.py --dry` on a hand-made stage-2 output: converged only when the four stage-1 globals moved < 1/3 sd and stage 2 converged (charge globals ignored; a missing status is not converged); stage-1 task scripts write `part_` files renamed on exit; `--start-s1` runs iteration-0 stage 1 at `--start-scale` |
 | test_closure_smoke.py | 2 | (slow) closure end to end on CPU: a coarse truth, stage 1 on two muons (sensitivity Gram matrix PSD), stage 2 with the seven globals (convergence status saved), the bake; stage 1 with `--reg-scan` on one muon |
 
 ### Pipeline fixtures

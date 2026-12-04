@@ -30,7 +30,8 @@ S1_GLOB = ('lifetime_us', 'velocity_cm_us', 'diffusion_trans_cm2_us', 'diffusion
 HERE = os.path.dirname(os.path.abspath(__file__))
 ap = argparse.ArgumentParser()
 ap.add_argument('--name', required=True)
-ap.add_argument('--start-data', required=True, help='glob of the iteration-0 stage-1 outputs')
+ap.add_argument('--start-data', default='', help='glob of the iteration-0 stage-1 outputs (or --start-s1)')
+ap.add_argument('--start-s1', action='store_true', help='run the iteration-0 stage 1 here, at --start-scale (<out-dir>/s1it0_<task>.npy)')
 ap.add_argument('--start-scale', default='', help='the --fit-scale those were made with (k=v,...)')
 ap.add_argument('--ids-file', default='', help='muon ids (whitespace separated); default 0 .. --n-muons - 1')
 ap.add_argument('--n-muons', type=int, default=1000)
@@ -99,8 +100,8 @@ def run_s1(j, fs):
     requeued instead (sbatch --wait can return before a requeued task reruns), the retry would submit a duplicate of it;
     both write the same output, the later rename wins."""
     out, part = f'{OUT}/s1it{j}_$ID.npy', f'{OUT}/part_s1it{j}_$ID.npy'
-    body = ('ID=$SLURM_ARRAY_TASK_ID\n' + ' '.join([PY, 'run_stage1.py', '--ids', f'$(sed -n "$((ID + 1))p" {IDSF})', '--fit-scale', fs,
-                                                   args.s1_args, '--out', part]) + f'\nmv {part} {out}')
+    body = ('ID=$SLURM_ARRAY_TASK_ID\n' + ' '.join([PY, 'run_stage1.py', '--ids', f'$(sed -n "$((ID + 1))p" {IDSF})']
+                                                   + (['--fit-scale', fs] if fs else []) + [args.s1_args, '--out', part]) + f'\nmv {part} {out}')
     missing = lambda: [i for i in range(NTASK) if not os.path.exists(f'{OUT}/s1it{j}_{i}.npy')]
     for r in range(1 + args.s1_retries):
         todo = missing()
@@ -126,6 +127,11 @@ def s2_converged(fn):
 STF = f'{OUT}/state.json'
 st = json.load(open(STF)) if os.path.exists(STF) else dict(k=0, data=args.start_data, scale=kv(args.start_scale), hist=[],
                                                            prev=args.s2_init or None, prev_is_init=bool(args.s2_init))
+if args.start_s1 and st['k'] == 0 and not os.path.exists(f'{OUT}/s2it0.npz'):   # iteration-0 stage 1 at --start-scale
+    miss = run_s1(0, ','.join(f'{n}={v:.7g}' for n, v in st['scale'].items()))
+    if miss and not args.dry: log(f'stage-1 (iteration 0) tasks without output: {miss}: stop (rerun to resume)'); raise SystemExit(1)
+    st['data'] = f'{OUT}/s1it0_*.npy'; json.dump(st, open(STF, 'w'), indent=1)
+if not st['data']: ap.error('--start-data or --start-s1 is required')
 while True:
     k = st['k']; s2out = f'{OUT}/s2it{k}.npz'
     if not os.path.exists(s2out):
