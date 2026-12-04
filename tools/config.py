@@ -576,7 +576,7 @@ class SimParams(NamedTuple):
     diffusion_long_cm2_us: jnp.ndarray    # Longitudinal diffusion coefficient
     recomb_params: Any              # ModifiedBoxParams, EMBParams or BirksParams
     response_models: Any            # dict {(vol_idx, plane_type): eqx.Module} or None
-    sce_models: Any                 # reserved, NOT read by the simulator (SCE maps are fixed at construction)
+    sce_models: Any                 # efield_distortions.SCEMaps (SCE on) or None (off); swappable per call
 
 
 class SCEOutputs(NamedTuple):
@@ -673,10 +673,12 @@ def create_sim_params(detector_config, recombination_model='modified_box',
         'modified_box', 'emb', 'birks' or 'passthrough'.
     response_models : dict or None
         {(vol_idx, plane_type): eqx.Module} for NN response, or None for DKernel.
-    sce_models : any
-        Reserved; not read by the simulator. SCE maps come from the HDF5 file
-        given at construction (``include_electric_dist``/``electric_dist_path``)
-        and are not differentiable parameters.
+    sce_models : SCEMaps or None
+        Space-charge maps (``tools.efield_distortions.SCEMaps``), or None for no
+        SCE. A simulator built with ``include_electric_dist=True`` puts its maps
+        in ``simulator.default_sim_params``; maps of the same shapes can be
+        swapped per call (``params._replace(sce_models=...)``) without
+        recompiling. None compiles a separate no-SCE variant.
     """
     from tools.geometry import get_drift_velocity
     velocity_cm_us = get_drift_velocity(detector_config)

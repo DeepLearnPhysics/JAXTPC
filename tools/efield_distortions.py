@@ -17,9 +17,11 @@ Main components
   querying a 3D vector field at arbitrary deposit positions.
 - ``create_single_interpolation_fn`` : Builds a JIT-compatible interpolation
   function for one volume's SCE map.
-- ``load_sce_maps_local`` / ``stack_sce_maps`` : Load one map per detector
-  volume from HDF5, convert each to its volume's local frame, and stack them
-  (``SCEMaps``) so the simulator's volume scan gives every volume its own map.
+- ``load_sce_maps_local`` / ``stack_sce_maps`` : Load an SCE map file,
+  express each volume's map in its local frame, and keep each distinct map once
+  (``SCEMaps``, the simulator's ``SimParams.sce_models``).
+- ``interpolate_maps`` / ``make_sce_fn`` : per-volume query of the stacked maps
+  inside the simulator's volume scan.
 - ``load_sce_per_volume`` : Same loading, returned as per-volume closures.
 
 Data layout
@@ -36,14 +38,16 @@ Grid metadata : origin_cm (3,), spacing_cm (3,)
 
 Each map covers a single volume (e.g., volume 0: x ∈ [-L, 0], volume 1: x ∈ [0, +L]),
 in global coordinates; its grid need not start at the anode (the local origin is
-taken from the grid edge). The file must hold exactly one ``volume_<i>`` group per
-detector volume. For JIT usage, maps are transposed to (3, Nx, Ny, Nz)
-channel-first layout and passed to ``interpolate_map_3d``.
+taken from the grid edge). A file holds one ``volume_<i>`` group per detector
+volume (a group may reference another volume's map with a ``map_index``
+attribute) or one ``shared`` local-frame map used by every volume.
 
 Frames: in the volume-local frame x_local = drift_direction * (x_anode - x_global),
 so the x axis is reversed for drift_direction = +1. The loader re-indexes the grid
-accordingly but keeps the E-field vector in GLOBAL components, the frame of the
-deposits' theta/phi, which recombination compares it with.
+and stores the E-field x component along x_local, so one map can serve volumes of
+either drift direction; ``make_sce_fn`` converts the field back to GLOBAL
+components at query time, the frame of the deposits' theta/phi, which
+recombination compares it with.
 """
 
 import os
@@ -443,19 +447,30 @@ _DEFAULT_SCE_PATH = os.path.join(
 )
 
 
-class SCEMaps(NamedTuple):
-    """Per-volume SCE maps in volume-local coordinates, stacked along a leading volume axis.
+class SCEVolumes(NamedTuple):
+    """Per-volume SCE record, stacked along a leading volume axis (scanned/vmapped with the deposits)."""
+    map_index: Any       # (V,) float32: index into SCEMaps.maps (float so the whole SimParams stays grad-able)
+    origin_cm: Any       # (V, 3) local-frame coordinates of the map's grid index [0, 0, 0]
+    spacing_cm: Any      # (V, 3) the map's grid spacing
+    velocity_cm_us: Any  # (V,) drift velocity the map's delta t was computed at
+    x_sign: Any          # (V,) -drift_direction: E_global_x = x_sign * E_local_x
 
-    Passed to the simulator's JIT functions as an argument and sliced by the volume
-    scan/vmap, so every volume uses its own map. Grids are edge-padded to a common
-    (Nx, Ny, Nz); with ``mode='nearest'`` interpolation the padding returns the same
-    values as the unpadded map.
+
+class SCEMaps(NamedTuple):
+    """SCE maps for the simulator: ``SimParams.sce_models``.
+
+    ``maps`` holds only the U DISTINCT maps (U <= number of volumes), local frame,
+    edge-padded to a common grid; it is a loop-invariant operand of the volume
+    scan/vmap and is never copied per volume (``interpolate_maps`` gathers the
+    8 trilinear corners from it directly). ``volumes`` is the small per-volume
+    record that is scanned. With ``mode='nearest'`` semantics the edge padding
+    returns the same values as the unpadded map.
+
+    Channels of ``maps``: [Ex, Ey, Ez] (V/cm, local frame: x along x_local, the
+    nominal field is +E0 x_local), [delta t (us), delta y (cm), delta z (cm)].
     """
-    efield: Any          # (V, 3, Nx, Ny, Nz) E-field [Ex, Ey, Ez] in V/cm, GLOBAL axis orientation
-    corr: Any            # (V, 3, Nx, Ny, Nz) [delta t (us), delta y (cm), delta z (cm)]
-    origin_cm: Any       # (V, 3) local-frame coordinates of grid index [0, 0, 0]
-    spacing_cm: Any      # (V, 3)
-    velocity_cm_us: Any  # (V,) drift velocity each map's delta t was computed at
+    maps: Any            # (U, Nx, Ny, Nz, 6) float32
+    volumes: SCEVolumes
 
 
 def _warn_coverage(i, vol, origin_local, spacing, shape):
@@ -469,100 +484,190 @@ def _warn_coverage(i, vol, origin_local, spacing, shape):
             for k, ax in enumerate(('x_local', 'y_local', 'z_local'))
             if origin_local[k] > need_lo[k] + tol or hi[k] < need_hi[k] - tol]
     if gaps:
-        warnings.warn(f'SCE map volume_{i} does not cover volume {i} '
+        warnings.warn(f'SCE map for volume {i} does not cover the volume '
                       f'(outside the grid the edge value is used): ' + '; '.join(gaps), stacklevel=3)
 
 
+def _validate_arrays(name, efield, corr, spacing):
+    if efield.shape != corr.shape or efield.ndim != 4 or efield.shape[-1] != 3:
+        raise ValueError(f'SCE map {name}: efield {efield.shape} and correction {corr.shape} '
+                         f'must both be (Nx, Ny, Nz, 3)')
+    if not np.all(spacing > 0):
+        raise ValueError(f'SCE map {name}: spacing_cm must be positive, got {spacing}')
+    if not np.all(np.isfinite(efield)):
+        raise ValueError(f'SCE map {name}: E-field map has non-finite values')
+
+
+def _to_local(vol_data, vol, name):
+    """One global-frame map -> (efield_local, corr_local, origin_local, spacing)."""
+    efield = np.array(vol_data['efield_map'], dtype=np.float32)       # (Nx, Ny, Nz, 3)
+    corr = np.array(vol_data['drift_correction_map'], dtype=np.float32)
+    origin = np.array(vol_data['origin_cm'], dtype=np.float64)
+    spacing = np.array(vol_data['spacing_cm'], dtype=np.float64)
+    _validate_arrays(name, efield, corr, spacing)
+    dd = vol.drift_direction
+    if dd == 1:                       # local x runs against global x: reverse the grid
+        efield = efield[::-1].copy()
+        corr = corr[::-1].copy()
+        x_edge = origin[0] + (efield.shape[0] - 1) * spacing[0]
+    else:
+        x_edge = origin[0]
+    efield[..., 0] *= -dd             # E x component along x_local
+    origin_local = np.array([dd * (vol.x_anode_cm - x_edge),
+                             origin[1] - vol.yz_center_cm[0],
+                             origin[2] - vol.yz_center_cm[1]], dtype=np.float64)
+    return efield, corr, origin_local, spacing
+
+
 def load_sce_maps_local(h5_path, volumes):
-    """Load per-volume SCE maps and convert them to each volume's local frame.
+    """Load an SCE map file and express every volume's map in that volume's local frame.
 
     Local frame (as ``tools.loader``): x_local = drift_direction * (x_anode - x_global),
-    y/z centered on the volume. For ``drift_direction == +1`` the x axis of the grid
-    is reversed so x_local increases along the grid. The grid origin is taken from the
-    map's own edge, so a map need not start at the anode.
+    y/z centred on the volume. For ``drift_direction == +1`` the grid's x axis is
+    reversed. The grid origin comes from the map's own edge, so a map need not
+    start at the anode. The E-field x component is expressed along x_local
+    (E_local_x = -drift_direction * E_global_x), so volumes of opposite drift
+    direction can share one map; the simulator converts back to global components
+    at query time (``SCEVolumes.x_sign``), the frame of the deposits' theta/phi.
+    Channel 0 (delta t) is a scalar and channels 1-2 (delta y, delta z) lie along
+    unflipped axes, so they never change sign.
 
-    The E-field VECTOR is kept in the global axis orientation (only the grid is
-    re-indexed): it is used only through |E| and |track . E| for recombination, and
-    the track angles (theta, phi) are global. Channel 0 (delta t) is a scalar and
-    channels 1-2 (delta y, delta z) are along unflipped axes, so none change sign.
+    File forms (``tools.utils.save_sce_data``): one ``volume_<i>`` group per detector
+    volume (global frame), any of which may instead reference another volume's map
+    with a ``map_index`` attribute; or a single ``shared`` group (local frame) used
+    by every volume. Volumes that reference the same data share one array object.
 
     Returns a list (one per volume) of dicts with 'efield' and 'corr' (Nx, Ny, Nz, 3),
-    'origin_cm' and 'spacing_cm' (3,) local, and 'drift_velocity_cm_us' (or None).
+    'origin_cm' and 'spacing_cm' (3,) local, 'drift_velocity_cm_us' (or None) and
+    'drift_direction'.
     """
-    from tools.utils import load_sce_data
+    from tools.utils import load_sce_file
 
-    vol_data_list = load_sce_data(h5_path)
-    if len(vol_data_list) != len(volumes):
-        raise ValueError(f'SCE map file {h5_path} has {len(vol_data_list)} volume groups, '
-                         f'the detector has {len(volumes)} volumes: one map per volume is required')
+    f = load_sce_file(h5_path)
+    vol_list, shared = f['volumes'], f['shared']
+    if shared is not None and vol_list:
+        raise ValueError(f'SCE map file {h5_path} has both a shared map and volume groups')
+    if shared is None and len(vol_list) != len(volumes):
+        raise ValueError(f'SCE map file {h5_path} has {len(vol_list)} volume groups, '
+                         f'the detector has {len(volumes)} volumes: one map per volume '
+                         f'(or a map_index reference, or a single shared map) is required')
+
+    if shared is not None:
+        ef = np.array(shared['efield_map'], dtype=np.float32)
+        co = np.array(shared['drift_correction_map'], dtype=np.float32)
+        sp = np.array(shared['spacing_cm'], dtype=np.float64)
+        _validate_arrays('shared', ef, co, sp)
+        base = dict(efield=ef, corr=co, origin_cm=np.array(shared['origin_cm'], dtype=np.float64),
+                    spacing_cm=sp, drift_velocity_cm_us=shared.get('drift_velocity_cm_us'))
+        per_vol = [base] * len(volumes)
+    else:
+        own = {}
+        for j, (d, vol) in enumerate(zip(vol_list, volumes)):
+            if 'map_index' in d:
+                continue
+            ef, co, o, sp = _to_local(d, vol, f'volume_{j}')
+            own[j] = dict(efield=ef, corr=co, origin_cm=o, spacing_cm=sp,
+                          drift_velocity_cm_us=d.get('drift_velocity_cm_us'))
+        per_vol = []
+        for i, d in enumerate(vol_list):
+            j = d.get('map_index', i)
+            if j not in own:
+                raise ValueError(f'SCE map volume_{i}: map_index {j} does not name a volume with its own map')
+            per_vol.append(own[j])
 
     out = []
-    for i, (vol_data, vol) in enumerate(zip(vol_data_list, volumes)):
-        efield = np.array(vol_data['efield_map'], dtype=np.float32)       # (Nx, Ny, Nz, 3)
-        corr = np.array(vol_data['drift_correction_map'], dtype=np.float32)
-        origin = np.array(vol_data['origin_cm'], dtype=np.float64)
-        spacing = np.array(vol_data['spacing_cm'], dtype=np.float64)
-        if efield.shape != corr.shape or efield.ndim != 4 or efield.shape[-1] != 3:
-            raise ValueError(f'SCE map volume_{i}: efield {efield.shape} and correction {corr.shape} '
-                             f'must both be (Nx, Ny, Nz, 3)')
-        if not np.all(spacing > 0):
-            raise ValueError(f'SCE map volume_{i}: spacing_cm must be positive, got {spacing}')
-        if not np.all(np.isfinite(efield)):
-            raise ValueError(f'SCE map volume_{i}: E-field map has non-finite values')
-        nx = efield.shape[0]
-        dd = vol.drift_direction
-
-        # Global x of the grid edge that becomes local index 0.
-        if dd == 1:
-            efield = efield[::-1].copy()
-            corr = corr[::-1].copy()
-            x_edge = origin[0] + (nx - 1) * spacing[0]
-        else:
-            x_edge = origin[0]
-        origin_local = np.array([dd * (vol.x_anode_cm - x_edge),
-                                 origin[1] - vol.yz_center_cm[0],
-                                 origin[2] - vol.yz_center_cm[1]], dtype=np.float64)
-        _warn_coverage(i, vol, origin_local, spacing, efield.shape)
-        v_map = vol_data.get('drift_velocity_cm_us')
-        try:
-            check_delta_t_map(corr, spacing, v_map, x0_cm=origin_local[0])
-        except ValueError as e:
-            raise ValueError(f'SCE map volume_{i}: {e}') from None
-        out.append(dict(efield=efield, corr=corr, origin_cm=origin_local, spacing_cm=spacing,
-                        drift_velocity_cm_us=v_map))
+    checked = {}
+    for i, (m, vol) in enumerate(zip(per_vol, volumes)):
+        _warn_coverage(i, vol, m['origin_cm'], m['spacing_cm'], m['efield'].shape)
+        key = (id(m['corr']), float(m['origin_cm'][0]))
+        if key not in checked:
+            try:
+                check_delta_t_map(m['corr'], m['spacing_cm'], m['drift_velocity_cm_us'], x0_cm=m['origin_cm'][0])
+            except ValueError as e:
+                raise ValueError(f'SCE map for volume {i}: {e}') from None
+            checked[key] = True
+        out.append(dict(m, drift_direction=int(vol.drift_direction)))
     return out
 
 
 def stack_sce_maps(local_maps, default_velocity_cm_us):
-    """Stack ``load_sce_maps_local`` output into one ``SCEMaps`` (edge-padded to a common grid).
+    """Build ``SCEMaps`` from ``load_sce_maps_local`` output, keeping each distinct map once.
 
-    A map without 'drift_velocity_cm_us' is taken to have been computed at
-    ``default_velocity_cm_us``.
+    Maps are de-duplicated by identity and by array content (grid placement,
+    origin and spacing, stays per volume in ``SCEVolumes``, so volumes whose
+    grids differ slightly in size still share identical arrays), edge-padded to a common grid and stacked as (U, Nx, Ny, Nz, 6). A map without
+    'drift_velocity_cm_us' is taken to have been computed at ``default_velocity_cm_us``.
     """
-    shape = tuple(int(max(m['efield'].shape[k] for m in local_maps)) for k in range(3))
+    import hashlib
+
+    uniq, index, by_id, by_hash = [], [], {}, {}
+    for m in local_maps:
+        k_id = (id(m['efield']), id(m['corr']))
+        if k_id in by_id:
+            index.append(by_id[k_id]); continue
+        h = hashlib.sha1()
+        for a in (m['efield'], m['corr']):
+            a = np.ascontiguousarray(a, dtype=np.float32)
+            h.update(str(a.shape).encode()); h.update(a.tobytes())
+        k = h.hexdigest()
+        if k not in by_hash:
+            by_hash[k] = len(uniq)
+            uniq.append(np.concatenate([m['efield'], m['corr']], axis=-1).astype(np.float32))
+        by_id[k_id] = by_hash[k]
+        index.append(by_hash[k])
+
+    shape = tuple(int(max(u.shape[k] for u in uniq)) for k in range(3))
 
     def _pad(a):
-        pads = [(0, shape[k] - a.shape[k]) for k in range(3)] + [(0, 0)]
-        return np.moveaxis(np.pad(a, pads, mode='edge'), -1, 0)          # (3, Nx, Ny, Nz)
+        return np.pad(a, [(0, shape[k] - a.shape[k]) for k in range(3)] + [(0, 0)], mode='edge')
 
     v = [m['drift_velocity_cm_us'] if m['drift_velocity_cm_us'] is not None else default_velocity_cm_us
          for m in local_maps]
     return SCEMaps(
-        efield=jnp.asarray(np.stack([_pad(m['efield']) for m in local_maps]), dtype=jnp.float32),
-        corr=jnp.asarray(np.stack([_pad(m['corr']) for m in local_maps]), dtype=jnp.float32),
-        origin_cm=jnp.asarray(np.stack([m['origin_cm'] for m in local_maps]), dtype=jnp.float32),
-        spacing_cm=jnp.asarray(np.stack([m['spacing_cm'] for m in local_maps]), dtype=jnp.float32),
-        velocity_cm_us=jnp.asarray(np.array(v, dtype=np.float32)),
-    )
+        maps=jnp.asarray(np.stack([_pad(u) for u in uniq]), dtype=jnp.float32),
+        volumes=SCEVolumes(
+            map_index=jnp.asarray(np.array(index, dtype=np.float32)),
+            origin_cm=jnp.asarray(np.stack([m['origin_cm'] for m in local_maps]), dtype=jnp.float32),
+            spacing_cm=jnp.asarray(np.stack([m['spacing_cm'] for m in local_maps]), dtype=jnp.float32),
+            velocity_cm_us=jnp.asarray(np.array(v, dtype=np.float32)),
+            x_sign=jnp.asarray(np.array([-m['drift_direction'] for m in local_maps], dtype=np.float32)),
+        ))
 
 
-def make_sce_fn(vol_sce, nominal_field_Vcm):
+def interpolate_maps(positions_cm, maps, map_index, origin_cm, spacing_cm):
+    """Trilinear interpolation of map ``map_index`` of a stacked (U, Nx, Ny, Nz, C) array.
+
+    Same values as ``interpolate_map_3d`` (``order=1``, ``mode='nearest'``: positions
+    outside the grid take the edge value), but gathers the 8 corners straight from
+    the stacked array, so selecting a map never copies it (also under vmap).
+    Returns (N, C).
+    """
+    shape = maps.shape[1:4]
+    hi = jnp.array([n - 1 for n in shape], dtype=jnp.float32)
+    c = jnp.clip((positions_cm - origin_cm) / spacing_cm, 0.0, hi)           # (N, 3)
+    i0 = jnp.minimum(jnp.floor(c), jnp.maximum(hi - 1.0, 0.0))
+    t = c - i0
+    i0 = i0.astype(jnp.int32)
+    i1 = jnp.minimum(i0 + 1, jnp.array([n - 1 for n in shape], dtype=jnp.int32))
+    m = jnp.asarray(map_index).astype(jnp.int32)
+    out = 0.0
+    for dx in (0, 1):
+        ix, wx = (i1[:, 0], t[:, 0]) if dx else (i0[:, 0], 1.0 - t[:, 0])
+        for dy in (0, 1):
+            iy, wy = (i1[:, 1], t[:, 1]) if dy else (i0[:, 1], 1.0 - t[:, 1])
+            for dz in (0, 1):
+                iz, wz = (i1[:, 2], t[:, 2]) if dz else (i0[:, 2], 1.0 - t[:, 2])
+                out = out + (wx * wy * wz)[:, None] * maps[m, ix, iy, iz]
+    return out
+
+
+def make_sce_fn(maps, vol_sce, nominal_field_Vcm):
     """One volume's SCE closure ``(positions_cm, velocity_cm_us) -> SCEOutputs``.
 
-    ``vol_sce`` is one volume's slice of ``SCEMaps`` (efield/corr (3, Nx, Ny, Nz),
-    origin/spacing (3,), velocity scalar), as the simulator's volume scan hands it
-    over, or None for the nominal closure (uniform field, no corrections).
-    Positions are volume-local (cm).
+    ``maps`` is ``SCEMaps.maps`` (all distinct maps) and ``vol_sce`` this volume's
+    slice of ``SCEMaps.volumes``, as the simulator's volume scan hands it over; or
+    ``vol_sce`` None for the nominal closure (uniform field, no corrections).
+    Positions are volume-local (cm). The returned field is in GLOBAL components.
     """
     from tools.config import SCEOutputs
 
@@ -576,15 +681,15 @@ def make_sce_fn(vol_sce, nominal_field_Vcm):
         return _nominal
 
     def _sce(positions_cm, velocity_cm_us):
-        E = interpolate_map_3d(positions_cm, vol_sce.efield, vol_sce.origin_cm, vol_sce.spacing_cm)
-        corr = interpolate_map_3d(positions_cm, vol_sce.corr, vol_sce.origin_cm, vol_sce.spacing_cm)
-        # Channel 0 = delta t (actual minus nominal drift time) at the map's velocity.
+        v = interpolate_maps(positions_cm, maps, vol_sce.map_index, vol_sce.origin_cm, vol_sce.spacing_cm)
+        E = v[:, :3] * jnp.stack([vol_sce.x_sign, 1.0, 1.0])                  # local -> global components
+        # Channel 3 = delta t (actual minus nominal drift time) at the map's velocity.
         # The runtime velocity scales the electron mobility uniformly:
         # t = x / v + delta_t vm / v = (x + vm delta_t) / v.
         return SCEOutputs(
             efield_correction=E / nominal_field_Vcm,
-            drift_time_corr_us=drift_time_correction(corr[:, 0], vol_sce.velocity_cm_us, velocity_cm_us),
-            drift_yz_corr_cm=corr[:, 1:3])
+            drift_time_corr_us=drift_time_correction(v[:, 3], vol_sce.velocity_cm_us, velocity_cm_us),
+            drift_yz_corr_cm=v[:, 4:6])
     return _sce
 
 
@@ -593,12 +698,12 @@ def load_sce_per_volume(h5_path=_DEFAULT_SCE_PATH, volumes=None):
     Load per-volume SCE maps and build JIT-compatible interpolation functions.
 
     With ``volumes``, maps are converted to volume-local coordinates
-    (``load_sce_maps_local``) and the returned functions take local-frame
-    positions; the E-field vector stays in the global axis orientation. Without
+    (``load_sce_maps_local``): the returned functions take local-frame positions
+    and return the E-field in local-frame components (x along x_local). Without
     ``volumes``, maps are returned in their original (global) coordinates.
 
-    The simulator does not use this; it stacks the maps (``stack_sce_maps``) and
-    passes them through the volume scan.
+    The simulator does not use this; it uses ``stack_sce_maps`` /
+    ``SimParams.sce_models``.
 
     Returns
     -------
@@ -611,6 +716,8 @@ def load_sce_per_volume(h5_path=_DEFAULT_SCE_PATH, volumes=None):
         maps = load_sce_maps_local(h5_path, volumes)
     else:
         from tools.utils import load_sce_data
+        if any('map_index' in d for d in load_sce_data(h5_path)):
+            raise ValueError('map_index references need volumes= (they are resolved in the local frame)')
         maps = [dict(efield=np.asarray(d['efield_map']), corr=np.asarray(d['drift_correction_map']),
                      origin_cm=np.asarray(d['origin_cm']), spacing_cm=np.asarray(d['spacing_cm']),
                      drift_velocity_cm_us=d.get('drift_velocity_cm_us'))

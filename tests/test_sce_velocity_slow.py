@@ -73,10 +73,11 @@ def test_sce_delta_t_follows_runtime_velocity(tmp_path):
                                   np.array([0.3], np.float32), s0.config, theta=np.array([np.pi / 4], np.float32),
                                   phi=np.zeros(1, np.float32), track_ids=np.zeros(1, np.int32))
     x = -166.0                                                            # 50 cm from the volume-0 anode (x = -216)
-    base = s0._default_sim_params
+    base = s0.default_sim_params                     # carries the zero map (SimParams.sce_models)
+    dt_maps = sims['dt'].default_sim_params.sce_models
     for f in (1.0, 1.2):
         prm = base._replace(velocity_cm_us=jnp.float32(v_map * f))
-        t_dt = _peak_tick(sims['dt'], dep(x), prm)
+        t_dt = _peak_tick(sims['dt'], dep(x), prm._replace(sce_models=dt_maps))
         t_moved = _peak_tick(s0, dep(x + DT_US * v_map), prm)
         t_here = _peak_tick(s0, dep(x), prm)
         assert t_dt == pytest.approx(t_moved, abs=0.05), (f, t_dt, t_moved)

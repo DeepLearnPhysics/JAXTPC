@@ -41,9 +41,9 @@ def compute_phi_drift(efield_correction, theta, phi, field_strength_Vcm):
 
     The track angles are in the GLOBAL frame (the loader transforms positions
     to the volume-local frame, not theta/phi), so ``efield_correction`` must be
-    in the global axis orientation too: the SCE loader re-indexes the map grid
-    into the local frame but keeps the field vector's global components. (For
-    a drift_direction = +1 volume the local x axis is reversed; mixing a local
+    in the global axis orientation too: the SCE maps store the field along
+    x_local, and ``make_sce_fn`` converts it back to global components. (For a
+    drift_direction = +1 volume the local x axis is reversed; mixing a local
     field with global angles would flip the sign of the x term of track . E.)
     field_strength_Vcm : scalar, nominal E-field magnitude (V/cm)
 

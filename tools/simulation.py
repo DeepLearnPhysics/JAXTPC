@@ -17,6 +17,7 @@ recompilation. Volume iteration uses lax.scan (default) or vmap.
 """
 
 import os
+import warnings
 
 import numpy as np
 import jax
@@ -225,10 +226,12 @@ class DetectorSimulator:
         if cfg.include_intrinsic_noise:
             self.input_files['noise_spectrum'] = cfg.noise_spectrum_path
 
-        # Load SCE maps (per-volume, local frame, stacked for the volume scan).
-        # None when SCE is off; passed to every JIT call as an argument.
-        self._sce_maps = self._load_sce(include_electric_dist, electric_dist_path)
-        self._include_sce = self._sce_maps is not None
+        # Load SCE maps (local frame, distinct maps kept once) into the default
+        # SimParams.sce_models: a dynamic JIT argument, so maps of the same shapes
+        # can be swapped per call without recompiling. None = SCE off.
+        sce_maps = self._load_sce(include_electric_dist, electric_dist_path)
+        self._include_sce = sce_maps is not None
+        self._default_sim_params = self._default_sim_params._replace(sce_models=sce_maps)
 
         # Volume iteration mode
         self._iterate = scan_over if iterate_mode == 'scan' else vmap_over
@@ -377,7 +380,21 @@ class DetectorSimulator:
         if missing:                        # map without its velocity: assume the configured one
             print(f"   SCE map volumes {missing} have no drift_velocity_cm_us: assuming their delta t "
                   f"was computed at {v_cfg:g} cm/us")
-        return stack_sce_maps(local_maps, v_cfg)
+        maps = stack_sce_maps(local_maps, v_cfg)
+        print(f"   SCE: {maps.maps.shape[0]} distinct map(s) of grid {tuple(maps.maps.shape[1:4])} "
+              f"for {len(local_maps)} volume(s)")
+        return maps
+
+    def _check_sce_params(self, sim_params):
+        """Warn once when a simulator built with SCE maps is called without them
+        (sim_params.sce_models None, e.g. SimParams from create_sim_params): that call
+        runs without SCE. Start from simulator.default_sim_params to keep the maps."""
+        if (self._include_sce and sim_params.sce_models is None
+                and not getattr(self, '_warned_sce_off', False)):
+            self._warned_sce_off = True
+            warnings.warn('SimParams.sce_models is None: this call runs WITHOUT space-charge '
+                          'effects although the simulator loaded SCE maps; use '
+                          'simulator.default_sim_params._replace(...) to keep them.', stacklevel=3)
 
     def _print_summary(self):
         """Print configuration summary after initialization."""
@@ -415,13 +432,15 @@ class DetectorSimulator:
         _nominal_field = float(self._default_sim_params.recomb_params.field_strength_Vcm)
 
         # ── SCE factory (local frame) ──
-        # sce_factory(vol_sce) builds one volume's SCE closure from that volume's
+        # sce_factory(sce_models, vol_sce) builds one volume's SCE closure from
+        # the distinct maps (sim_params.sce_models.maps, loop-invariant) and that volume's
         # slice of the stacked SCEMaps (sliced by the volume scan/vmap), or the
         # nominal (no-distortion) closure when vol_sce is None (SCE off).
         from tools.efield_distortions import make_sce_fn
 
-        def sce_factory(vol_sce):
-            return make_sce_fn(vol_sce, _nominal_field)
+        def sce_factory(sce_models, vol_sce):
+            return make_sce_fn(None if sce_models is None else sce_models.maps,
+                               vol_sce, _nominal_field)
 
         # ── Response factories ──
         kernels = self.response_kernels
@@ -541,7 +560,7 @@ class DetectorSimulator:
             pk = kernels  # PixelResponseKernel
 
             def process_one_volume(vol_deps, vol_key, vol_sce, sim_params):
-                sce_fn = sce_factory(vol_sce)
+                sce_fn = sce_factory(sim_params.sce_models, vol_sce)
                 vol_int = compute_volume_physics(
                     vol_deps, sim_params, vol_geom, sce_fn, _recomb_fn)
 
@@ -575,7 +594,7 @@ class DetectorSimulator:
             _PLANE_LABELS = tuple(cfg.plane_names[0])
 
             def process_one_volume(vol_deps, vol_key, vol_sce, sim_params):
-                sce_fn = sce_factory(vol_sce)
+                sce_fn = sce_factory(sim_params.sce_models, vol_sce)
                 vol_int = compute_volume_physics(
                     vol_deps, sim_params, vol_geom, sce_fn, _recomb_fn)
 
@@ -657,26 +676,31 @@ class DetectorSimulator:
                         vol_int.photons, in_window)
 
         # ── Production JIT ──
+        def _sce_volumes(sim_params):
+            # Per-volume SCE record (scanned); the maps themselves stay a
+            # loop-invariant operand inside sim_params.
+            return None if sim_params.sce_models is None else sim_params.sce_models.volumes
+
         @jax.jit
-        def _calculator_jit(sim_params, stacked_deps, noise_key, sce_maps):
+        def _calculator_jit(sim_params, stacked_deps, noise_key):
             vol_keys = jax.random.split(noise_key, n_volumes)
             fn = lambda deps, key, sce: process_one_volume(deps, key, sce, sim_params)
-            return iterate(fn, (stacked_deps, vol_keys, sce_maps))
+            return iterate(fn, (stacked_deps, vol_keys, _sce_volumes(sim_params)))
 
         self._calculator_jit = _calculator_jit
 
         # ── Light-only JIT ──
         def light_one_volume(vol_deps, vol_sce, sim_params):
-            sce_fn = sce_factory(vol_sce)
+            sce_fn = sce_factory(sim_params.sce_models, vol_sce)
             vol_int = compute_volume_physics(
                 vol_deps, sim_params, vol_geom, sce_fn, _recomb_fn)
             return (vol_int.charges, vol_int.photons, vol_int.positions_cm,
                     vol_int.interaction_ids, vol_int.root_track_ids)
 
         @jax.jit
-        def _light_calculator_jit(sim_params, stacked_deps, sce_maps):
+        def _light_calculator_jit(sim_params, stacked_deps):
             fn = lambda deps, sce: light_one_volume(deps, sce, sim_params)
-            return iterate(fn, (stacked_deps, sce_maps))
+            return iterate(fn, (stacked_deps, _sce_volumes(sim_params)))
 
         self._light_calculator_jit = _light_calculator_jit
 
@@ -685,7 +709,7 @@ class DetectorSimulator:
             n_segments = self.n_segments
 
             def diff_one_volume(vol_deps, vol_sce, sim_params):
-                sce_fn = sce_factory(vol_sce)
+                sce_fn = sce_factory(sim_params.sce_models, vol_sce)
                 vol_int = compute_volume_physics(
                     vol_deps, sim_params, vol_geom, sce_fn, _recomb_fn)
 
@@ -711,9 +735,9 @@ class DetectorSimulator:
                 return tuple(plane_signals)
 
             @jax.remat
-            def _forward_diff(params, stacked_deps, sce_maps):
+            def _forward_diff(params, stacked_deps):
                 fn = lambda deps, sce: diff_one_volume(deps, sce, params)
-                return iterate(fn, (stacked_deps, sce_maps))
+                return iterate(fn, (stacked_deps, _sce_volumes(params)))
 
             self._forward_diff = _forward_diff
 
@@ -755,7 +779,8 @@ class DetectorSimulator:
 
         # Stack and run
         stacked_deps = jax.tree.map(lambda *xs: jnp.stack(xs), *deposits.volumes)
-        raw_out = self._calculator_jit(sim_params, stacked_deps, noise_key, self._sce_maps)
+        self._check_sce_params(sim_params)
+        raw_out = self._calculator_jit(sim_params, stacked_deps, noise_key)
         stacked_signal, stacked_hits, all_qs, all_charges, all_photons, all_in_window = raw_out
 
         # Unstack signals
@@ -897,9 +922,10 @@ class DetectorSimulator:
         if sim_params is None:
             sim_params = self._default_sim_params
 
+        self._check_sce_params(sim_params)
         stacked_deps = jax.tree.map(lambda *xs: jnp.stack(xs), *deposits.volumes)
         all_charges, all_photons, all_positions, all_interaction_ids, all_root_track_ids = \
-            self._light_calculator_jit(sim_params, stacked_deps, self._sce_maps)
+            self._light_calculator_jit(sim_params, stacked_deps)
 
         filled_volumes = tuple(
             vol._replace(
@@ -977,8 +1003,7 @@ class DetectorSimulator:
                 (n_vol,) + jnp.asarray(x).shape),
             dummy_vol)
         _ = self._calculator_jit(
-            self._default_sim_params, stacked_dummy, jax.random.PRNGKey(0),
-            self._sce_maps)
+            self._default_sim_params, stacked_dummy, jax.random.PRNGKey(0))
         print(f"JIT compilation finished (total_pad={pad:,}, iterate={self._volume_mode}).")
 
     def forward(self, params, deposits):
@@ -997,7 +1022,8 @@ class DetectorSimulator:
         cfg = self._sim_config
         deposits = pad_deposit_data(deposits, cfg.total_pad)
         stacked_deps = jax.tree.map(lambda *xs: jnp.stack(xs), *deposits.volumes)
-        all_signals = self._forward_diff(params, stacked_deps, self._sce_maps)
+        self._check_sce_params(params)
+        all_signals = self._forward_diff(params, stacked_deps)
         # all_signals is a tuple of (n_volumes, num_wires_plane, T) per plane
         return tuple(
             all_signals[p][v]
@@ -1060,7 +1086,8 @@ class DetectorSimulator:
             ))
 
         stacked_deps = jax.tree.map(lambda *xs: jnp.stack(xs), *volumes)
-        all_signals = self._forward_diff(params, stacked_deps, self._sce_maps)
+        self._check_sce_params(params)
+        all_signals = self._forward_diff(params, stacked_deps)
         # all_signals is a tuple of (n_volumes, num_wires_plane, T) per plane
         return tuple(
             all_signals[p][v]

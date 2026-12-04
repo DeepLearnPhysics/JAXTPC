@@ -2,8 +2,10 @@
 Space-charge (SCE) maps on multi-volume detectors.
 
 Files under test: tools/efield_distortions.py (compute_drift_corrections,
-check_delta_t_map, load_sce_maps_local, stack_sce_maps, make_sce_fn) and the
-per-volume SCE wiring in tools/simulation.py (maps scanned with the volumes).
+check_delta_t_map, load_sce_maps_local, stack_sce_maps, interpolate_maps,
+make_sce_fn), the SCE file forms of tools/utils.py, and the SCE wiring in
+tools/simulation.py (distinct maps in SimParams.sce_models, a per-volume record
+scanned with the volumes).
 
 - each volume gets its own map through the volume scan/vmap (not volume 0's)
 - a map grid that does not start at the anode is placed by its real edge, for
@@ -14,6 +16,12 @@ per-volume SCE wiring in tools/simulation.py (maps scanned with the volumes).
   against the analytic drift time of a linear longitudinal field
 - the field compared with the track angles is in the frame of theta/phi
 - check_delta_t_map refuses NaN, a velocity in the wrong unit and |delta t| too large
+- shared maps are stored once (U distinct maps, not V copies): a `shared` group,
+  `map_index` references, and identical content across volumes of either drift
+  direction; sharing gives the same corrections as per-volume copies
+- interpolate_maps (corner gather from the stacked maps) == interpolate_map_3d
+- one compile per simulator: several events and a swapped same-shape map via
+  SimParams.sce_models keep _cache_size() == 1 (scan and vmap)
 All CPU, synthetic maps.
 """
 
@@ -30,7 +38,7 @@ from tools.config import VolumeDeposits, create_sim_params
 from tools.drift import apply_drift_corrections
 from tools.efield_distortions import (
     check_delta_t_map, compute_drift_corrections, load_sce_maps_local,
-    make_sce_fn, stack_sce_maps,
+    interpolate_map_3d, interpolate_maps, make_sce_fn, stack_sce_maps,
 )
 from tools.physics import compute_phi_drift, compute_volume_physics
 from tools.simulation import scan_over, vmap_over
@@ -77,8 +85,9 @@ def _local_maps(tmp_path, vols, entries, name='sce.h5'):
     return load_sce_maps_local(path, vols)
 
 
-def _slice(maps, v):
-    return jax.tree.map(lambda a: a[v], maps)
+def _sce_fn(maps, v):
+    """Volume v's SCE closure, as the simulator's scan builds it."""
+    return make_sce_fn(maps.maps, jax.tree.map(lambda a: a[v], maps.volumes), E0)
 
 
 # =========================================================================
@@ -109,7 +118,7 @@ class TestGridPlacement:
     def test_offset_grid_both_directions(self, tmp_path, dd, x_range, x_grid):
         vol = _vol(x_range, dd, y_range=(0.0, 20.0), z_range=(-30.0, -10.0))
         m = _local_maps(tmp_path, [vol], [self._linear_entry(vol, *x_grid)])[0]
-        sce = make_sce_fn(_slice(stack_sce_maps([m], V0), 0), E0)
+        sce = _sce_fn(stack_sce_maps([m], V0), 0)
         rng = np.random.default_rng(0)
         n = 64
         local = np.stack([rng.uniform(0, vol.max_drift_cm, n),
@@ -214,7 +223,7 @@ class TestRoundTripPlusDirection:
     def test_consumer_drift_time(self, loaded):
         """Off-grid query points: the drift time the simulator uses equals the analytic t(s)."""
         _, _, maps = loaded
-        sce = make_sce_fn(_slice(maps, 0), E0)
+        sce = _sce_fn(maps, 0)
         s = np.array([2.5, 10.5, 25.5, 29.5])
         pos = jnp.asarray(np.stack([s, np.zeros(4), np.zeros(4)], axis=1), dtype=jnp.float32)
         for v in (V0, 1.25 * V0):
@@ -226,7 +235,7 @@ class TestRoundTripPlusDirection:
 
     def test_consumer_field(self, loaded):
         _, _, maps = loaded
-        out = make_sce_fn(_slice(maps, 0), E0)(jnp.array([[15.0, 0.0, 0.0]]), V0)
+        out = _sce_fn(maps, 0)(jnp.array([[15.0, 0.0, 0.0]]), V0)
         np.testing.assert_allclose(float(out.efield_correction[0, 0]), -(1 + self.EPS * 0.5), rtol=1e-5)
 
 
@@ -266,9 +275,9 @@ class TestPerVolumeScan:
         v = float(params.velocity_cm_us)
 
         def body(d, sce):
-            vi = compute_volume_physics(d, params, None, make_sce_fn(sce, E0), recomb)
+            vi = compute_volume_physics(d, params, None, make_sce_fn(maps.maps, sce, E0), recomb)
             return vi.drift_time_us, vi.positions_yz_cm, vi.charges
-        t, yz, e_mag = iterate(body, (deps, maps))
+        t, yz, e_mag = iterate(body, (deps, maps.volumes))
         for vol, (dt, dy, e) in enumerate([(1.0, 0.1, E0), (3.0, -0.2, 2 * E0)]):
             np.testing.assert_allclose(np.asarray(t[vol]), local[:, 0] / v + dt * V0 / v, rtol=1e-5)
             np.testing.assert_allclose(np.asarray(yz[vol][:, 0]), local[:, 1] + dy, atol=1e-5)
@@ -279,7 +288,7 @@ class TestPerVolumeScan:
         v = float(params.velocity_cm_us)
 
         def body(d, sce):
-            vi = compute_volume_physics(d, params, None, make_sce_fn(sce, E0), recomb)
+            vi = compute_volume_physics(d, params, None, make_sce_fn(None, sce, E0), recomb)
             return vi.drift_time_us, vi.charges
         for iterate in (scan_over, vmap_over):
             t, e_mag = iterate(body, (deps, None))
@@ -303,7 +312,7 @@ def test_phi_drift_uses_frame_of_track_angles(tmp_path, dd):
     ef = np.zeros(shape + (3,)); ef[..., 0] = -E0 * np.cos(a); ef[..., 1] = E0 * np.sin(a)
     (x0, x1), (y0, y1), (z0, z1) = vol.ranges_cm
     e = _entry(ef, np.zeros(shape + (3,)), [x0, y0, z0], [(x1 - x0) / 4, (y1 - y0) / 2, (z1 - z0) / 2])
-    sce = make_sce_fn(_slice(stack_sce_maps(_local_maps(tmp_path, [vol], [e]), V0), 0), E0)
+    sce = _sce_fn(stack_sce_maps(_local_maps(tmp_path, [vol], [e]), V0), 0)
     out = sce(jnp.array([[10.0, 0.0, 0.0]]), V0)
     phi_drift, e_mag = compute_phi_drift(out.efield_correction, jnp.array([np.pi / 2]), jnp.array([b]), E0)
     assert float(phi_drift[0]) == pytest.approx(np.arccos(abs(np.cos(a + b))), abs=1e-5)
@@ -396,3 +405,171 @@ def test_simulator_uses_per_volume_maps(tmp_path, compact_detector):
     assert q_diff[1] == pytest.approx(q_low[1], rel=1e-6)
     assert q_diff[1] < 0.99 * q_same[1]                      # weaker field: more recombination
     assert q_vmap == pytest.approx(q_diff, rel=1e-6)
+
+
+# =========================================================================
+# Distinct maps stored once
+# =========================================================================
+
+def _mirror_vols(n_pairs=3):
+    """n_pairs cathode-sharing pairs: (dd=-1, dd=+1) volumes, 20 cm drift each, along x."""
+    vols = []
+    for k in range(n_pairs):
+        c = 60.0 * k
+        vols += [_vol((c - 20.0, c), -1), _vol((c, c + 20.0), 1)]
+    return vols
+
+
+def _local_shared_entry(shape=(11, 5, 5)):
+    """A non-uniform map in the volume-local frame (x_local from the anode, y/z centred)."""
+    origin = np.array([-1.0, -11.0, -11.0])
+    spacing = np.array([22.0 / (shape[0] - 1), 22.0 / (shape[1] - 1), 22.0 / (shape[2] - 1)])
+    X, Y, Z = _grid(origin, spacing, shape)
+    ef = np.stack([E0 * (1 + 0.002 * X), 3.0 * Y, -2.0 * Z], axis=-1)
+    corr = np.stack([-0.01 * X, 0.004 * Y, 0.001 * X * Z], axis=-1)
+    return _entry(ef, corr, origin, spacing)
+
+
+def _global_from_local(entry, vol):
+    """The global-frame map of ``entry`` (local frame) placed in ``vol``."""
+    ef, corr = np.array(entry['efield_map']), np.array(entry['drift_correction_map'])
+    o, sp = entry['origin_cm'], entry['spacing_cm']
+    dd, nx = vol.drift_direction, ef.shape[0]
+    ef = ef.copy(); ef[..., 0] *= -dd                          # x component along global x
+    x_first = vol.x_anode_cm - dd * o[0]                       # global x of local index 0
+    if dd == 1:                                                # global grid runs the other way
+        ef, corr = ef[::-1].copy(), corr[::-1].copy()
+        x0 = x_first - (nx - 1) * sp[0]
+    else:
+        x0 = x_first
+    return _entry(ef, corr, [x0, o[1] + vol.yz_center_cm[0], o[2] + vol.yz_center_cm[1]], sp)
+
+
+class TestSharedStorage:
+
+    def _query(self, maps, vols):
+        rng = np.random.default_rng(1)
+        pos = jnp.asarray(np.stack([rng.uniform(0, 20, 32), rng.uniform(-10, 10, 32),
+                                    rng.uniform(-10, 10, 32)], axis=1), dtype=jnp.float32)
+        return [_sce_fn(maps, v)(pos, V0) for v in range(len(vols))]
+
+    def test_shared_group_one_copy(self, tmp_path):
+        vols = _mirror_vols()
+        path = str(tmp_path / 'shared.h5')
+        save_sce_data(path, shared=_local_shared_entry())
+        maps = stack_sce_maps(load_sce_maps_local(path, vols), V0)
+        assert maps.maps.shape[0] == 1 and maps.volumes.map_index.shape == (len(vols),)
+        np.testing.assert_array_equal(np.asarray(maps.volumes.map_index), 0)
+
+    def test_map_index_one_copy(self, tmp_path):
+        vols = _mirror_vols()
+        entries = [_global_from_local(_local_shared_entry(), vols[0])] + [{'map_index': 0}] * (len(vols) - 1)
+        maps = stack_sce_maps(_local_maps(tmp_path, vols, entries), V0)
+        assert maps.maps.shape[0] == 1
+
+    def test_identical_content_deduplicated_across_drift_directions(self, tmp_path):
+        """The same physical map written per volume (V copies in the file) is kept once on the device,
+        also for volumes of opposite drift direction."""
+        vols = _mirror_vols()
+        loc = _local_shared_entry()
+        maps = stack_sce_maps(_local_maps(tmp_path, vols, [_global_from_local(loc, v) for v in vols]), V0)
+        assert maps.maps.shape[0] == 1
+        np.testing.assert_array_equal(np.asarray(maps.volumes.x_sign), [1, -1] * 3)
+
+    def test_same_arrays_different_extents_share(self, tmp_path):
+        """Identical arrays on volumes of different size (e.g. DUNE FD1, or ND-LAr ranges that differ in the
+        last float bits) are stored once; each volume keeps its own grid placement."""
+        vols = [_vol((-30.0, 0.0), -1), _vol((0.0, 29.7), 1)]
+        maps = stack_sce_maps(_local_maps(tmp_path, vols, [_uniform_entry(v, dt_us=0.2) for v in vols]), V0)
+        assert maps.maps.shape[0] == 1
+        sp = np.asarray(maps.volumes.spacing_cm)
+        assert sp[0, 0] == pytest.approx(30.0 / 8) and sp[1, 0] == pytest.approx(29.7 / 8)
+
+    def test_distinct_content_kept(self, tmp_path):
+        vols = _mirror_vols(1)
+        a, b = _local_shared_entry(), _local_shared_entry()
+        b['drift_correction_map'] = b['drift_correction_map'] * 2.0
+        maps = stack_sce_maps(_local_maps(tmp_path, vols, [_global_from_local(a, vols[0]),
+                                                             _global_from_local(b, vols[1])]), V0)
+        assert maps.maps.shape[0] == 2
+        np.testing.assert_array_equal(np.asarray(maps.volumes.map_index), [0, 1])
+
+    def test_shared_equals_per_volume_copies(self, tmp_path):
+        """Every storage form gives each volume the same corrections, and the field in global components."""
+        vols = _mirror_vols(1)
+        loc = _local_shared_entry()
+        p_sh = str(tmp_path / 'sh.h5'); save_sce_data(p_sh, shared=loc)
+        p_ix = str(tmp_path / 'ix.h5'); save_sce_data(p_ix, [_global_from_local(loc, vols[0]), {'map_index': 0}])
+        p_pv = str(tmp_path / 'pv.h5'); save_sce_data(p_pv, [_global_from_local(loc, v) for v in vols])
+        outs = [self._query(stack_sce_maps(load_sce_maps_local(p, vols), V0), vols) for p in (p_sh, p_ix, p_pv)]
+        for other in outs[1:]:
+            for a, b in zip(outs[0], other):
+                for fa, fb in zip(a, b):
+                    np.testing.assert_allclose(np.asarray(fa), np.asarray(fb), rtol=1e-6, atol=1e-6)
+        # same local field, opposite global x for the two drift directions
+        np.testing.assert_allclose(np.asarray(outs[0][0].efield_correction[:, 0]),
+                                   -np.asarray(outs[0][1].efield_correction[:, 0]), rtol=1e-6)
+
+    def test_bad_map_index_raises(self, tmp_path):
+        vols = _mirror_vols(1)
+        with pytest.raises(ValueError, match='map_index'):
+            save_sce_data(str(tmp_path / 'b.h5'), [{'map_index': 1}, {'map_index': 0}])
+
+
+def test_interpolate_maps_matches_map_coordinates():
+    rng = np.random.default_rng(2)
+    maps = np.stack([rng.normal(size=(7, 4, 5, 6)), rng.normal(size=(7, 4, 5, 6))]).astype(np.float32)
+    origin = jnp.array([1.0, -2.0, 0.5]); spacing = jnp.array([2.0, 1.5, 0.7])
+    pos = jnp.asarray(rng.uniform(-5, 18, size=(200, 3)), dtype=jnp.float32)        # inside and outside
+    for m in (0, 1):
+        ref = interpolate_map_3d(pos, jnp.moveaxis(jnp.asarray(maps[m]), -1, 0), origin, spacing)
+        got = interpolate_maps(pos, jnp.asarray(maps), jnp.float32(m), origin, spacing)
+        np.testing.assert_allclose(np.asarray(got), np.asarray(ref), rtol=1e-5, atol=1e-5)
+
+
+# =========================================================================
+# One compile per simulator; maps swapped through SimParams
+# =========================================================================
+
+@pytest.mark.requires_kernels
+@pytest.mark.requires_config
+@pytest.mark.skipif(not _HAS_KERNELS, reason='response kernels missing')
+@pytest.mark.parametrize('mode', ['scan', 'vmap'])
+def test_sce_single_compile_and_swap(tmp_path, compact_detector, mode):
+    from tools.loader import build_deposit_data
+    from tools.simulation import DetectorSimulator
+
+    det = compact_detector()
+    vols = [_vol(v['geometry']['ranges'][0], v['geometry']['drift_direction'], v['geometry']['ranges'][1],
+                 v['geometry']['ranges'][2]) for v in det['volumes']]
+
+    def write(name, e_mags):
+        p = str(tmp_path / name)
+        save_sce_data(p, [_uniform_entry(v, e_mag=e, dt_us=0.5) for v, e in zip(vols, e_mags)])
+        return p
+
+    sim = DetectorSimulator(det, total_pad=8, response_chunk_size=8, include_track_hits=False,
+                            include_electric_dist=True, electric_dist_path=write('a.h5', (E0, 0.8 * E0)),
+                            iterate_mode=mode)
+    params = sim.default_sim_params
+    assert params.sce_models is not None and params.sce_models.maps.shape[0] == 2
+
+    def event(k):
+        x = np.array([[-1000.0 + 37 * k, 50.0, 0.0], [1000.0 - 41 * k, -50.0, 0.0]], np.float32)
+        return build_deposit_data(x, np.full(2, 2.0, np.float32), np.full(2, 3.0, np.float32), sim.config,
+                                  theta=np.full(2, np.pi / 4, np.float32), phi=np.zeros(2, np.float32),
+                                  track_ids=np.zeros(2, np.int32))
+
+    for k in range(3):
+        _, _, out = sim.process_event(event(k), sim_params=params)
+    assert sim._calculator_jit._cache_size() == 1
+    q_a = float(out.volumes[1].charge[0])
+
+    other = stack_sce_maps(load_sce_maps_local(write('b.h5', (E0, 0.5 * E0)), sim.config.volumes), V0)
+    assert other.maps.shape == params.sce_models.maps.shape
+    _, _, out_b = sim.process_event(event(2), sim_params=params._replace(sce_models=other))
+    assert sim._calculator_jit._cache_size() == 1                  # swapped maps: no recompile
+    assert float(out_b.volumes[1].charge[0]) < 0.99 * q_a          # and they are used
+
+    with pytest.warns(UserWarning, match='WITHOUT space-charge'):
+        sim.process_event(event(0), sim_params=params._replace(sce_models=None))
