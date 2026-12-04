@@ -36,6 +36,9 @@ def test_stage1_stage2_bake(tmp_path):
         f = rec['fit']
         assert np.all(np.isfinite(f['theta'])) and f['chi2_img'] < f['chi2_start']
         assert set(f['sens']['names']) == {'lifetime_us', 'velocity_cm_us', 'diffusion_trans_cm2_us', 'diffusion_long_cm2_us'}
+        S = f['sens']['S']                                   # Gram matrix: PSD by construction; refinement never raises S_jj
+        assert np.all(np.isfinite(S)) and np.linalg.eigvalsh(S)[0] >= -1e-9 * np.abs(S).max()
+        assert np.all(np.asarray(f['sens']['refine']) <= 1 + 1e-9)
     out2, bake = os.path.join(tmp, 's2.npz'), os.path.join(tmp, 'map.npz')
     log2 = _run(['run_stage2.py', '--inputs', os.path.join(tmp, 's1_*.npy'), '--truth', truth, '--pot-deg', '3',
                  '--iters', '3', '--save', out2, '--bake', bake, '--bake-h', '20'], tmp)

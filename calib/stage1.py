@@ -35,6 +35,7 @@ from calib import banded_gn as BG
 from tools.noise import load_noise_params, _get_noise_spectrum_shape, _generate_noise_for_plane
 
 _NCPU = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else 1
+SENS_REFINE = 8                                   # Stage1.sensitivity: PCG steps refining the profiling of theta
 
 
 def to_global_mm(r, LZ):                                       # frame F (cm) -> simulator (mm)
@@ -317,7 +318,9 @@ class Stage1:
         """Stage-1 export for global simulator parameters phi_j (relative: SimParams field names[j] = nominal x (1 + phi_j)),
         at phi = 0, from the fit record f and its image obs:
           dth (P+1, G)  d theta_hat / d phi (implicit function theorem on f['H'], the fit's information matrix);
-          S (G, G), g (G,)  the image's own information on phi with theta profiled: chi2_min(phi) ~ chi2_min(0) + 2 g.phi + phi'S phi.
+          S (G, G), g (G,)  the image's own information on phi with theta profiled: chi2_min(phi) ~ chi2_min(0) + 2 g.phi + phi'S phi
+                            (S: Gram matrix of the profiled tangent images in float64, PSD by construction; refine: S_jj
+                            after each profiling refinement step / at its start).
         With these, stage 2 sees each muon's summaries as functions of phi (calib.stage2 'globals')."""
         cv = self.curve_nn(f['NN'], f['e1'], f['e2']); P, data = cv['P'], cv['data']
         assert P == len(f['theta']), (P, len(f['theta']))
@@ -345,8 +348,16 @@ class Stage1:
             def cross(th_, data_, KT):                         # J_theta' K t_j, (G, Pb)
                 _, vjp = jax.vjp(lambda t: img(jnp.zeros(G, jnp.float32), t, data_), th_)
                 return jax.lax.map(lambda ct: vjp(ct)[0], KT)
-            self._sens[key] = (jax.jit(tang), jax.jit(cross))
-        tang, cross = self._sens[key]
+
+            def resid(th_, data_, D):                          # profiled tangents r_j = t_j + J_theta D_j, (G, nw, nt) per plane
+                _, jv = jax.linearize(lambda p, t: img(p, t, data_), jnp.zeros(G, jnp.float32), th_)
+                return jax.lax.map(lambda a: jv(a[0], a[1]), (jnp.eye(G, dtype=jnp.float32), D))
+
+            def jth(th_, data_, D):                            # J_theta D_j, (G, nw, nt) per plane
+                _, jv = jax.linearize(lambda t: img(jnp.zeros(G, jnp.float32), t, data_), th_)
+                return jax.lax.map(jv, D)
+            self._sens[key] = (jax.jit(tang), jax.jit(cross), jax.jit(resid), jax.jit(jth))
+        tang, cross, resid, jth = self._sens[key]
         th = jnp.asarray(np.concatenate([f['theta'], np.zeros(cv['Pb'] - P)]), jnp.float32)
         S0, T = tang(th, data)
         S0 = [np.asarray(s, np.float64) for s in S0]; T = [np.asarray(t, np.float64) for t in T]
@@ -369,8 +380,46 @@ class Stage1:
         # regulariser of the summaries: the charge pattern along the track is stage 2's ruler model, so the prior must
         # not inform phi). dth keeps the objective that produced the summaries.
         Gs = 0.5 * (Gi + Gi.T); Gs = Gs + 1e-9 * np.diag(np.diag(H)[:P])     # charge groups without image support
-        Ai = np.linalg.solve(Gs, np.concatenate([Hsp, gi[:, None]], 1))
-        return dict(names=list(names), iv=iv, dth=dth, S=Hpp - Hsp.T @ Ai[:, :G], g=g - Hsp.T @ Ai[:, G],
+        Ai = np.linalg.solve(Gs, Hsp)
+        # S as a Gram matrix: the profiled tangent images r_j = t_j + J_theta D_j (D: the theta that absorbs phi_j),
+        # S_jk = <r_j, K r_k>, g_j = <K r_j, model - obs>, in float64 on the host. PSD by construction (K PSD) and second
+        # order in an error of D. The explicit Schur complement Hpp - Hsp' Gs^-1 Hsp cancels two nearly equal terms (the
+        # charges absorb most of phi's effect; ~2e5 measured) assembled in float32, and went non-PSD.
+        # D minimises each column's <r_j, K r_j> (separable in j): the lower of the starts -Gs^-1 Hsp and -H^-1 Hsp, then
+        # preconditioned conjugate gradients with an exact line search on the quadratic (J p from a theta-only tangent,
+        # never as a difference of large images): each step can only lower S_jj, whatever the accuracy of the float32
+        # Gs. Preconditioner: the fit's information matrix (image + charge prior; the float32 image-only Gs can be
+        # indefinite and give ascent directions).
+        Kf = lambda X: [np.stack([self.noise.apply_K(x[j], pl) for j in range(G)]) for pl, x in enumerate(X)]
+        ip = lambda X, Y: sum(np.einsum('jwt,jwt->j', x, y) for x, y in zip(X, Y))          # per-column <x_j, y_j>
+        Hp_ = H[:P, :P].copy()
+        for e_ in range(30):                                  # (a fit without a minimum: shift until PD; only a preconditioner)
+            try: Hc = SL.cho_factor(Hp_); break
+            except np.linalg.LinAlgError: Hp_ = Hp_ + 1e-6 * np.diag(np.abs(np.diag(H[:P, :P]))) * 10 ** e_
+
+        def start(D_):
+            R_ = [np.asarray(r, np.float64) for r in resid(th, data, jnp.asarray(D_, jnp.float32))]; KR_ = Kf(R_)
+            return R_, KR_, ip(R_, KR_)
+        D = np.zeros((G, cv['Pb'])); D[:, :P] = -Ai.T; R, KR, s1 = start(D)
+        D2 = np.zeros((G, cv['Pb'])); D2[:, :P] = -SL.cho_solve(Hc, Hsp).T; R2, KR2, s2 = start(D2)
+        use2 = s2 < s1                                        # per column: the lower start
+        D[use2] = D2[use2]; R = [np.where(use2[:, None, None], b_, a_) for a_, b_ in zip(R, R2)]
+        KR = [np.where(use2[:, None, None], b_, a_) for a_, b_ in zip(KR, KR2)]
+        Sjj = [ip(R, KR)]; zq_old = p_old = None
+        for _ in range(SENS_REFINE):
+            q = np.asarray(cross(th, data, tuple(jnp.asarray(k, jnp.float32) for k in KR)), np.float64)[:, :P]   # J' K r_j, (G, P)
+            z = SL.cho_solve(Hc, q.T).T; zq = np.sum(z * q, 1)
+            pd = -z if p_old is None else -z + np.maximum(zq / zq_old, 0)[:, None] * p_old                     # PCG (Fletcher-Reeves)
+            Pp = np.zeros((G, cv['Pb'])); Pp[:, :P] = pd
+            JP = [np.asarray(x, np.float64) for x in jth(th, data, jnp.asarray(Pp, jnp.float32))]; KJP = Kf(JP)
+            den = ip(JP, KJP); al = np.where(den > 0, -np.sum(q * pd, 1) / np.where(den > 0, den, 1), 0.)
+            al = np.maximum(al, 0.)                                                                       # descent only
+            D[:, :P] += al[:, None] * pd; R = [r + al[:, None, None] * jp for r, jp in zip(R, JP)]
+            KR = [k + al[:, None, None] * kj for k, kj in zip(KR, KJP)]
+            Sjj.append(ip(R, KR)); zq_old, p_old = zq, pd
+        S_g = sum(np.einsum('jwt,kwt->jk', r, k) for r, k in zip(R, KR)); S_g = 0.5 * (S_g + S_g.T)
+        g_g = sum(np.einsum('jwt,wt->j', k, s - np.asarray(o, np.float64)) for k, s, o in zip(KR, S0, obs))
+        return dict(names=list(names), iv=iv, dth=dth, S=S_g, g=g_g, refine=(np.array(Sjj[1:]) / Sjj[0]).tolist(),
                     S_prior=Hpp + b.T @ dth, g_prior=g + dth.T @ gt, g_raw=g, Hpp=Hpp,
                     newton_dec=float(gt @ np.linalg.solve(H, gt)))
 
