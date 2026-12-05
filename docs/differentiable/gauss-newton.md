@@ -3,8 +3,10 @@
 On the [differentiable path](overview.md) (`differentiable=True, n_segments=N`, wire readout), the
 wire signal of `forward_segments` is a scatter-add of one response patch per deposit. Every fit
 parameter (track geometry, charges, the [SCE map](../physics/sce.md), `SimParams` scalars) reaches
-the patch only through four per-deposit inputs (drift distance, wire and time offsets, intensity),
-so the Jacobian factorises through them instead of one full-plane forward per parameter.
+the patch through four per-deposit inputs (drift distance, wire and time offsets, intensity),
+so the Jacobian factorises through them instead of one full-plane forward per parameter. The
+exception is the diffusion coefficients: `response_patch(p, ...)` builds the diffusion table from
+`p` itself, so they also enter the patch directly (differentiate `response_patch` in `p` for them).
 
 ```python
 L = sim.forward_segments_local(p, positions_mm, de, dx)   # per (volume, plane), as forward_segments
