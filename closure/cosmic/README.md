@@ -45,7 +45,7 @@ python3 iterate.py --name it --start-s1 --n-muons 1000 --s1-args '--truth truth.
   `[converged] yes` only if it stopped on a Newton decrement below `--gn-tol` and the globals are determined
   given the field (their Schur complement in the Jacobi-scaled normal matrix, not rescaled, has its smallest
   eigenvalue >= the step's floor `EIG_FLOOR`, 1e-6). Field-only directions below the floor are a warning,
-  not a failure: the step floors them, so their sign is float32 noise. Saved in the `--save` file as `converged`, `conv_reason`,
+  not a failure: the step does not move them, and their sign is float32 noise. Saved in the `--save` file as `converged`, `conv_reason`,
   `conv_warning`, `newton_dec`, `schur_min_eig`, `n_floor_field`.
 - Stage 1 at a fit velocity other than the generator's (`--fit-scale velocity_cm_us=s`): the start
   (and truth) curve is placed in the fit model's apparent frame (x stretched by s) and the volume mask

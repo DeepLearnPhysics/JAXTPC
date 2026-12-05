@@ -946,11 +946,12 @@ class Stage2:
         glob_step."""
         Ds, w0, V0 = scaled_eig(A)                            # Jacobi-scaled, curvature floored (scaled_eig)
         nfl = int((w0 < EIG_FLOOR).sum())
-        if nfl: self.log(f"    curvature floor: {nfl} scaled eigenvalues < {EIG_FLOOR:g} (min {w0[0]:.3g}) raised to it")
+        if nfl: self.log(f"    curvature floor: {nfl} scaled eigenvalues < {EIG_FLOOR:g} (min {w0[0]:.3g}) not stepped")
 
         def solve(M_):
             d_, w_, V_ = scaled_eig(M_) if M_ is not A else (Ds, w0, V0)
-            return d_ * (V_ @ ((V_.T @ (d_ * b)) / np.maximum(w_, EIG_FLOOR)))
+            keep = w_ >= EIG_FLOOR                            # directions the data and prior determine; none other is stepped
+            return d_ * (V_ @ np.where(keep, (V_.T @ (d_ * b)) / np.where(keep, w_, 1.), 0.))
         dc = solve(A)
         ic = np.array([self.K + i for i, n in enumerate(self.gnames) if n in self.charge.own], int)
         if not len(ic) or self.glob_step <= 0 or np.abs(dc[ic]).max() <= self.glob_step: return dc

@@ -38,10 +38,12 @@ Moyal ruler factor;
   loss per plane as `cap_patches` response patches. It does not depend on the deposit count; a fit
   that overflows it logs a warning.
 - **Stage-2 Newton step.** The step is solved Jacobi-scaled (field-prior and global curvatures span
-  ~1e19), with the scaled eigenvalues floored at `1e-6` (a modified Newton step: directions the
-  float32 accumulation leaves indefinite keep the descent sign instead of being inverted; their
-  step is set by the floor, and the line search and trust region bound it). A non-positive Newton
-  decrement stops the fit as a failure.
+  ~1e19), along the scaled eigenvectors with eigenvalue >= `1e-6` only. Directions below that floor
+  (which float32 accumulation can leave indefinite) are determined by neither the data nor the prior, so
+  they are not stepped: a step of b / floor there grew their coefficients without bound, and the float32
+  cancellation in E = E0 + G c then put about ±0.1-1 of noise on the objective, enough to stall the line
+  search (measured on the 50-muon closure: 8.4 of a 9.3 decrement was in those directions). A non-positive
+  Newton decrement stops the fit as a failure.
 - **Trust region.** The charge model's own globals (gain, recombination) move at most
   `glob_step` (0.1, logarithmic) per step: Levenberg-Marquardt damping on their block.
 - **Lifetime.** Stage 1's free group charges absorb its image information (`NO_IMAGE`): on the
@@ -70,12 +72,12 @@ field in the generator. `run_stage2.py`: the seven globals above, momentum by La
 (updated after every accepted field step), muons dropped whose stage-1 image chi2 exceeds the noise
 expectation by more than 7 sd (`--excess-sd`, data only) and, after the fit, those with chi2/dof
 above 3. A stage-2 fit counts as converged (`Stage2.gn_status`, `calib.stage2.gn_check`) only if it stopped on a
-Newton decrement below `gn_tol` (measured in the step's own, floored system) and the globals are determined given the
+Newton decrement below `gn_tol` (measured over the directions the step moves) and the globals are determined given the
 field: their Schur complement S in the Jacobi-scaled F + prior (field block floored at `1e-6`) has its smallest
 eigenvalue at or above `1e-6`. In that system S_jj = 1 - R_j^2, the fraction of global j's curvature the field does not
 explain, so a global degenerate with the field fails the test as well as one degenerate with other globals.
 Field-only directions below the floor (eigenvalues of the scaled field block) give a warning, not a failure: the
-step floors them, so their sign is float32 noise and they move only as far as the floor allows. A non-finite or
+step does not move them, and their sign is float32 noise. A non-finite or
 non-positive decrement stops the fit as `no descent`. `iterate.py` alternates stage 2 and a re-linearised stage 1
 until the stage-1 globals (lifetime, velocity, diffusions) each move by less than 1/3 sd and that stage 2
 converged; `--max-outer N` runs at most N + 1 stage 2s.

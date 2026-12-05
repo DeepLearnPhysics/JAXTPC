@@ -160,10 +160,11 @@ def test_newton_step_trust_region_on_the_charge_globals():
     np.testing.assert_allclose(Stage2.newton_step(st, A, b), x, rtol=1e-8)
 
 
-def test_newton_step_floors_negative_curvature():
-    """An indefinite curvature (float32 accumulation in poorly constrained directions): the negative
-    scaled eigenvalue is raised to EIG_FLOOR, so the step along it keeps the gradient's sign (an
-    inverted Newton step would ascend there) and is b's component / EIG_FLOOR; the others are Newton."""
+def test_newton_step_skips_floored_curvature():
+    """An indefinite curvature (float32 accumulation in poorly constrained directions): along a
+    scaled eigenvalue below EIG_FLOOR the data and prior determine nothing, so the step has no
+    component there (neither an inverted Newton step, which would ascend, nor b / EIG_FLOOR, which
+    would grow the undetermined coefficients); the others are Newton, and the step still descends."""
     rng = np.random.default_rng(2)
     Q = np.linalg.qr(rng.standard_normal((5, 5)))[0]
     A = Q @ np.diag([-1e-3, 1., 2., 3., 4.]) @ Q.T
@@ -173,8 +174,7 @@ def test_newton_step_floors_negative_curvature():
     d, w, V = scaled_eig(A)                                            # the scaled problem the step is solved in
     assert w[0] < 0 < w[1]
     y, bs = V.T @ (dc / d), V.T @ (d * b)                              # step and gradient in the scaled eigenbasis
-    assert y[0] * bs[0] > 0                                            # descent along the negative direction
-    np.testing.assert_allclose(y[0], bs[0] / EIG_FLOOR, rtol=1e-6)
+    assert abs(y[0]) < 1e-9 * np.abs(y[1:]).max()                      # not stepped along the floored direction
     np.testing.assert_allclose(y[1:], bs[1:] / w[1:], rtol=1e-6)
 
 
