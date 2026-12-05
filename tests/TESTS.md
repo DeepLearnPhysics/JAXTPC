@@ -23,6 +23,19 @@ Smoke tests for `examples/`. `test_mcs_forward_model` (MCS forward-model physics
 checks, no detector) runs by default; the end-to-end example runs (muon fit and
 event display, MCS globals fit, small segments run) need `JAXTPC_SLOW_TESTS=1`.
 
+### test_apparent.py (11 tests)
+
+Apparent (nominal-frame) position of a point, `tools/apparent.py`, and the applied SCE maps in `/config/sce`.
+
+| Test | What it checks |
+|------|----------------|
+| Nominal formula | SCE off: x - drift_direction * v * t, y/z unchanged, both drift directions |
+| Volume assignment | Same volume as build_deposit_data, faces and outside points included |
+| Simulator chain | SCE on: equals loader -> SCE closure -> compute_volume_physics (t0 + drift time, displaced y/z) |
+| Interpolation | numpy trilinear == interpolate_maps, on and off the grid |
+| Constant shift / clamp | Analytic shift with delta t scaled by the map velocity; negative drift time clamped |
+| /config/sce | write_config3 -> read_geometry round trip; include_sce without maps raises |
+
 ### test_recombination.py (11 tests)
 
 Charge/light partition (`tools/recombination.py`), Modified Box and EMB.

@@ -142,6 +142,7 @@ def write_config3(f, role, cfg, params, recomb_model, dataset_name, sources, n_e
     g.attrs['include_sce'] = thresholds['sce'] is not None
     if thresholds['sce'] is not None:
         g.attrs['sce_path'] = thresholds['sce']
+    write_sce_config(g, getattr(params, 'sce_models', None), thresholds['sce'] is not None)
     g.attrs['detector_config_yaml'] = detector_yaml
     g.attrs['n_volumes'] = cfg.n_volumes
     g.attrs['readout_type'] = cfg.volumes[0].readout_type
@@ -166,6 +167,33 @@ def write_config3(f, role, cfg, params, recomb_model, dataset_name, sources, n_e
     if pedestals is not None:
         g.create_dataset('pedestals', data=pedestals)
         g.attrs['n_bits'] = digitization_config.n_bits
+
+
+def write_sce_config(g, sce_models, include_sce):
+    """config/sce: the space-charge maps exactly as the simulator applied them.
+
+    The distinct maps (U, Nx, Ny, Nz, 6) in the volume-local frame, edge-padded
+    to a common grid (channels in tools.apparent.SCE_CHANNELS), and the
+    per-volume record that places them. With these and the rest of /config,
+    tools.apparent.apparent_position reproduces where the readout put any point
+    without the input map file. Nothing is written when SCE is off.
+    """
+    if include_sce != (sce_models is not None):
+        raise ValueError(f'include_sce is {include_sce} but the simulator params '
+                         f'{"carry no" if sce_models is None else "carry"} SCE maps')
+    if sce_models is None:
+        return
+    from tools.apparent import SCE_CHANNELS
+    s = g.create_group('sce')
+    s.create_dataset('maps', data=np.asarray(sce_models.maps, dtype=np.float32), **_COMPRESSION)
+    vols = sce_models.volumes
+    s.create_dataset('map_index', data=np.asarray(vols.map_index).astype(np.int32))
+    for k in ('origin_cm', 'spacing_cm', 'velocity_cm_us', 'x_sign'):
+        s.create_dataset(k, data=np.asarray(getattr(vols, k), dtype=np.float32))
+    s.attrs['channels'] = np.array(SCE_CHANNELS, dtype=h5py.string_dtype())
+    s.attrs['frame'] = ('volume-local, cm: x = drift_direction * (x_anode - x), '
+                        'y - y_center, z - z_center')
+    s.attrs['interpolation'] = 'trilinear, clamped to the grid (tools.apparent.interpolate)'
 
 
 def input_file_record(paths):
