@@ -88,7 +88,9 @@ under its own lock. See [docs/production/batch.md](../docs/production/batch.md#t
 
 ## Overflow protection
 
-`total_pad`, `max_keys`, `maxg` and `max_buckets` raise `RuntimeError` when an
-event exceeds them; run_batch logs the event to
-`{outdir}/logs/overflow_events_{NAME}.csv` and skips it. Use a profiler-generated
-`--production-config` to size them.
+`total_pad`, `max_keys`, `maxg` and `max_buckets` raise `CapacityOverflow`
+(`tools/errors.py`) when an event exceeds them; run_batch skips the event and
+lists it in the `skipped` group of every output file (schema in
+[data-formats](../docs/production/data-formats.md)). Any other error, in the
+simulation, a reader or a save worker, fails the run with a non-zero exit. Use
+a profiler-generated `--production-config` to size them.

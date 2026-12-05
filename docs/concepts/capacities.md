@@ -3,9 +3,9 @@
 The production simulator compiles **once** for fixed array shapes (see
 [padding & masking](padding-masking.md)), so every buffer it allocates has a
 statically sized capacity. Those capacities must be large enough for the data —
-if an event exceeds one, the behavior ranges from a hard crash to a silent
-truncation depending on *which* capacity overflowed. This page is the reference
-for every capacity, the array it bounds, and its overflow path. Sizing them is
+an event that exceeds one raises `CapacityOverflow` and `run_batch` skips it;
+a chunk size that does not divide `total_pad` fails at construction. This page
+is the reference for every capacity, the array it bounds, and its overflow path. Sizing them is
 the [profiler](../production/profiler.md)'s job; this page explains what it is
 sizing and why the failure modes differ.
 
@@ -17,36 +17,38 @@ sizing and why the failure modes differ.
 
 ## Capacity map (D5)
 
-Each capacity bounds one array dimension, and each has a distinct overflow path:
-**crash** (hard `RuntimeError`, event fails), **log-skip** (raise on host,
-caught by `run_batch`, event logged and skipped), or **truncate** (result
-is clipped and a warning is logged).
+Each capacity bounds one array dimension. An overflow raises
+`CapacityOverflow` (`tools/errors.py`, a `RuntimeError` subclass) with a
+`reason`: `total_pad_overflow`, `maxg_overflow`, `max_keys_overflow` or
+`max_buckets_overflow`.
 
-In `run_batch` every one of these `RuntimeError`s (load-time `total_pad`, and `maxg`,
-`max_keys`, `max_buckets` in `process_event`) is caught: the event is written to the
-overflow CSV and skipped, and the run continues. Nothing reprocesses it; to recover
+In `run_batch` this (load-time `total_pad`, and `maxg`, `max_keys`,
+`max_buckets` in `process_event`) is the only exception that skips an event:
+the event is skipped, listed in the `skipped` group of every output file (see
+[data formats](../production/data-formats.md)), and the run continues. Nothing reprocesses it; to recover
 it, re-run the affected files or tasks with larger capacities (dprod:
 `dprod tasks <stage> --missing`, then `dprod reset-stage <stage> --tasks ...`).
+Any other exception fails the run.
 
 | Capacity | Bounds | Where checked | Overflow path |
 |---|---|---|---|
-| `total_pad` | deposits per volume (leading array dim) | `tools/loader.py` (load time) | **crash** — `RuntimeError` at load |
-| `maxg` / `maxg_medium` | groups per event (box first dim) | `process_event` host check | **log-skip** — `RuntimeError`, event skipped |
-| `max_keys` | track-hits box-cell budget | `process_event` host check | **crash** — `RuntimeError` (count still correct) |
-| `max_buckets` | active buckets (bucketed mode only) | `process_event` host check | **crash** — `RuntimeError` |
+| `total_pad` | deposits per volume (leading array dim) | `tools/loader.py` (load time) | **skip** — `CapacityOverflow` at load |
+| `maxg` / `maxg_medium` | groups per event (box first dim) | `process_event` host check | **skip** — `CapacityOverflow` |
+| `max_keys` | track-hits box-cell budget | `process_event` host check | **skip** — `CapacityOverflow` (count still correct) |
+| `max_buckets` | active buckets (bucketed mode only) | `process_event` host check | **skip** — `CapacityOverflow` |
 | `response_chunk` / `hits_chunk` | `fori_loop` chunk size | simulator `__init__` | **crash at construction** — must divide `total_pad` |
 | box dims (`box_bpy/bpz/bt`, `box_bw/btw`) | per-group footprint tile | derived analytically | no runtime overflow (bounded by grouping rule) |
 
 ```mermaid
 flowchart LR
     D[deposits] -->|per volume| TP[total_pad<br/>load-time]
-    TP -->|crash| X1[RuntimeError at load]
+    TP -->|skip| X1[CapacityOverflow at load]
     D -->|per event| MG[maxg<br/>box dim 0]
-    MG -->|log-skip| X2[event skipped + logged]
+    MG -->|skip| X2[CapacityOverflow]
     D -->|track-hits| MK[max_keys<br/>cell budget]
-    MK -->|crash| X3[RuntimeError]
+    MK -->|skip| X3[CapacityOverflow]
     D -->|bucketed mode| MB[max_buckets]
-    MB -->|crash| X4[RuntimeError]
+    MB -->|skip| X4[CapacityOverflow]
     TP -->|must divide| CH[response_chunk / hits_chunk]
     CH -->|crash at __init__| X5[ValueError]
 ```
@@ -59,12 +61,12 @@ The fixed length every per-volume deposit array is padded to. Bounds the leading
 dimension of `positions_mm (total_pad, 3)`, `de`, `dx`, `charges`, etc. Checked
 in the loader when splitting deposits into volumes.
 
-!!! danger "Overflow: hard crash at load"
+!!! danger "Overflow: skip at load"
     ```text
     Volume 0 has 512,340 deposits > total_pad (450,000).
     Increase --total-pad or run profiler.setup_production.
     ```
-    The event never reaches the GPU. Sized to the max deposit count over the
+    The event never reaches the GPU; `run_batch` skips it. Sized to the max deposit count over the
     dataset (or p99.9 with `--use-p999`).
 
 ### `maxg` / `maxg_medium` — groups per event
@@ -80,12 +82,12 @@ after load) and raised.
 medium or high simulator per event by exact group count); it bounds the same
 array, just for the smaller-capacity simulator.
 
-!!! warning "Overflow: log & skip"
+!!! warning "Overflow: skip"
     ```text
     maxg overflow vol 0: n_groups=118,204 >= maxg=110,000.
     Increase --maxg or run profiler.setup_production.
     ```
-    `run_batch` catches this, logs it as `maxg_overflow` and **skips** the event;
+    `run_batch` **skips** the event and lists it in `skipped/` as `maxg_overflow`;
     it is not reprocessed. `maxg` is sized generously (p99.95 of the group
     distribution) so only a rare tail is skipped; to recover it, re-run the
     affected tasks with a larger `maxg`.
@@ -96,14 +98,14 @@ The number of distinct box cells whose accumulated `|signal| > inter_thresh`
 across the whole event (the storage budget for non-zero track-hit entries).
 Checked on the host against the reported cell count.
 
-!!! danger "Overflow: crash (count is correct, storage truncates)"
+!!! danger "Overflow: skip (count is correct, storage truncates)"
     ```text
     track_hits overflow vol 0 plane 2: count=9,412,880 >= max_keys=9,000,000.
     Increase --max-keys or run profiler.setup_production.
     ```
     The reported `count` is the true number of cells, so it tells you exactly
     how high to set `max_keys`. The stored keys truncate; the sim raises so you
-    don't ship a truncated result.
+    don't ship a truncated result, and `run_batch` skips the event.
 
 `max_keys` is the trickiest capacity because it depends on charge, not just
 geometry. The profiler estimates it **without simulating** every event: per
@@ -139,7 +141,7 @@ step), **not** capacities in the overflow sense — but each **must divide
 Only used by the bucketed accumulation mode (below). Bounds the number of active
 sparse buckets `(max_buckets, B1, B2)`. Checked on the host after the sim.
 
-!!! danger "Overflow: crash"
+!!! danger "Overflow: skip"
     ```text
     Bucket overflow vol 0 plane 2: num_active=1,024 >= max_active_buckets=1,000.
     Increase --max-buckets.

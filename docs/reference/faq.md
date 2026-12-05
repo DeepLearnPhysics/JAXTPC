@@ -36,7 +36,8 @@ Volume 0 has 512,340 deposits > total_pad (450,000).
 Increase --total-pad or run profiler.setup_production.
 ```
 
-Raised in `tools/loader.py` **before the event reaches the GPU** — hard crash.
+Raised in `tools/loader.py` **before the event reaches the GPU**; in batch,
+`run_batch` skips the event and lists it in `skipped/`.
 Size `total_pad` to the max deposit count over the dataset. See
 [capacities → total_pad](../concepts/capacities.md#total_pad-deposits-per-volume).
 
@@ -47,8 +48,8 @@ maxg overflow vol 0: n_groups=118,204 >= maxg=110,000.
 Increase --maxg or run profiler.setup_production.
 ```
 
-Raised on the host in `process_event`. In batch, `run_batch` **catches this, logs
-it as `maxg_overflow`, skips the event**; it is not reprocessed. Bump `maxg` (or the
+Raised on the host in `process_event`. In batch, `run_batch` **skips the event and
+lists it in `skipped/` as `maxg_overflow`**; it is not reprocessed. Bump `maxg` (or the
 tiered `maxg_medium`) and re-run the affected tasks. See
 [capacities → maxg](../concepts/capacities.md#maxg-maxg_medium-groups-per-event).
 
@@ -59,7 +60,7 @@ track_hits overflow vol 0 plane 2: count=9,412,880 >= max_keys=9,000,000.
 Increase --max-keys or run profiler.setup_production.
 ```
 
-Raised in `process_event` (in batch, `run_batch` logs and skips the event). The reported `count` is the **true** cell count, so
+Raised in `process_event` (in batch, `run_batch` skips the event and lists it in `skipped/`). The reported `count` is the **true** cell count, so
 set `max_keys` above it. `max_keys` is charge-dependent (the profiler estimates it
 without simulating; see the calibration knobs). See
 [capacities → max_keys](../concepts/capacities.md#max_keys-track-hits-box-cell-budget).
@@ -71,8 +72,8 @@ Bucket overflow vol 0 plane 2: num_active=1,024 >= max_active_buckets=1,000.
 Increase --max-buckets.
 ```
 
-Only happens in **bucketed** (wire) accumulation mode (`--bucketed`). Inert for
-pixel. See [capacities → max_buckets](../concepts/capacities.md#max_buckets-active-buckets-bucketed-mode).
+Only happens in **bucketed** (wire) accumulation mode (`--bucketed`); in batch,
+`run_batch` skips the event. Inert for pixel. See [capacities → max_buckets](../concepts/capacities.md#max_buckets-active-buckets-bucketed-mode).
 
 ### `total_pad` not divisible by a chunk size
 
