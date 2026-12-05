@@ -42,5 +42,5 @@ def wire_cfg(post_window=0.06):
                                                     'recomb_parameters': {'alpha': 0.93, 'beta': 0.212}}},
             'medium': {'type': 'liquid_argon',
                        'properties': {'density': 1.396, 'ionization_energy': 23.6, 'excitation_ratio': 0.21},
-                       'temperature': 87., 'pressure': 1.0},
+                       'temperature': T_K, 'pressure': 1.0},
             'electric_field': {'field_strength': E0}}
