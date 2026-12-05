@@ -7,8 +7,8 @@ q = |s| / v(|E|). The apparent position is (v0 t, y_anode, z_anode), so
     Dx = v0 t - x0 = sum h (v0 q - 1),   Dy, Dz = transverse offset at the anode.
 
 Only the deviation e = p - (nominal p) is accumulated (free of round-off growing with the step
-count in float32). Guards: Ex >= 0.2 E0 in the slope and |E| in [0.2, 10] E0 for v (lines that
-would turn back end on the field cage).
+count in float32). Guards (EX_MIN, EM_MIN, EM_MAX below): Ex >= 0.2 E0 in the slope and |E| in [0.2, 10] E0 for v
+(lines that would turn back end on the field cage).
 
 ``field(p, want)`` returns (E (N,3), G, A): G = dE/dc (N,3,K) and A = dE/dr (N,3,3) when
 ``want`` asks for them (else None). With ``jac='r'`` the trace also returns dD/dr0 (N,3,3), with
@@ -29,21 +29,28 @@ def _vm(q, S):                       # per-point (3,) @ (3, K)
     return q[:, 0, None] * S[:, 0] + q[:, 1, None] * S[:, 1] + q[:, 2, None] * S[:, 2]
 
 
+# Guards of the trace (relative to the nominal field E0), not physics: a field that turns back toward the cathode
+# (Ex -> 0) or a far-from-nominal |E| happens only where a fit is unconstrained (a corner of the box) or along a line that
+# ends on the field cage. There the slope's Ex is held at EX_MIN E0 and the velocity's |E| clipped to [EM_MIN, EM_MAX] E0
+# (the velocity, and its derivative, then constant); inside the bounds the trace is exact.
+EX_MIN, EM_MIN, EM_MAX = 0.2, 0.2, 10.
+
+
 def slope(E, G, A, E0, T_K, jac):
     """s, q and (jac) their derivatives through E: ds/dr, ds/dc, dq/dr, dq/dc."""
     Exr = E[:, 0]
-    Ex = jnp.maximum(Exr, 0.2 * E0)
+    Ex = jnp.maximum(Exr, EX_MIN * E0)
     s = E / Ex[:, None]
     Emr = jnp.linalg.norm(E, axis=1)
-    Em = jnp.clip(Emr, 0.2 * E0, 10 * E0)
+    Em = jnp.clip(Emr, EM_MIN * E0, EM_MAX * E0)
     v = drift_velocity(Em, T_K)
     sn = jnp.linalg.norm(s, axis=1)
     q = sn / v
     if not jac:
         return s, q, None, None, None, None
-    okx = (Exr > 0.2 * E0).astype(E.dtype)
+    okx = (Exr > EX_MIN * E0).astype(E.dtype)
     dsdE = (jnp.eye(3)[None] - okx[:, None, None] * s[:, :, None] * jnp.eye(3)[0][None, None, :]) / Ex[:, None, None]
-    vp = jax.vmap(jax.grad(lambda e: drift_velocity(e, T_K)))(Em) * ((Emr > 0.2 * E0) & (Emr < 10 * E0)).astype(E.dtype)
+    vp = jax.vmap(jax.grad(lambda e: drift_velocity(e, T_K)))(Em) * ((Emr > EM_MIN * E0) & (Emr < EM_MAX * E0)).astype(E.dtype)
     dqdE = _vm(s / sn[:, None], dsdE) / v[:, None] - (sn * vp / v ** 2)[:, None] * E / jnp.maximum(Emr, 1e-6)[:, None]
     sr, qr = _mm(dsdE, A), _vm(dqdE, A)
     sc = _mm(dsdE, G) if G is not None else None
