@@ -158,9 +158,17 @@ The interpolation is built from JAX primitives and is linear in the map values,
 and `SimParams.sce_models` is a JIT argument of the differentiable path too, so
 gradients flow with respect to deposit **positions** and to the **map values**
 (`sce_models.maps`; tested through `process_event_light`, where the charge
-depends on the field). `map_index` is stored as float32 so that `jax.grad` over
-a whole `SimParams` is allowed; its gradient is meaningless. No optimizable or
-learned SCE model beyond these grids exists.
+depends on the field, and against finite differences through `forward_segments`
+in `tests/test_sce_sim.py`). The position gradient is constant within a grid cell;
+on a cell boundary it is a subgradient (exactly on a grid face the clamp splits
+the tie: half the inside derivative; `tests/test_sce.py`). `map_index` is stored
+as float32 so that `jax.grad` over a whole `SimParams` is allowed; its gradient
+is meaningless. No optimizable or learned SCE model beyond these grids exists.
+
+The track–field angle of EMB recombination is `tools.physics.track_field_angle`,
+`atan2(|t × E|, |t · E|)` with a safe norm: its gradient is finite for a track
+parallel to the field and at `E = 0` (angle 0 there; recombination is total). The
+`arccos` of `|cos|` gives NaN gradients in both cases.
 
 ## Toy / utility generators
 
