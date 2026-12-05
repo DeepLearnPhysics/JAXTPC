@@ -24,7 +24,7 @@ python3 -c "import common as C; from calib.truth import make_field; make_field('
 # stage 1 (20 muons per array task) at --start-scale, stage 2, re-linearised stage 1, ... until converged
 python3 iterate.py --name it --start-s1 --n-muons 1000 --s1-args '--truth truth.npz' --s2-args '--truth truth.npz' \
     --s1-res '<sbatch resources>' --s2-res '<sbatch resources>' [--sif <container>] --out-dir out/it --log-dir out/logs
-# one pass (stage 1 + one stage 2, no re-linearisation): add --max-outer 0; bake the map: --s2-args '... --bake out/map.npz'
+# one pass (stage 1 + one stage 2, no re-linearisation): add --max-outer 0; bake the map: --s2-args '... --bake out/map.h5'
 # existing stage-1 outputs instead of --start-s1: --start-data 'out/s1_*.npy' [--start-scale <their --fit-scale>]
 ```
 

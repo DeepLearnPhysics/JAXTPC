@@ -4,13 +4,14 @@ Reports the achieved field error (|D_fit - D_true| on a 12x16x20 grid, p68 and m
 estimator's CRLB, and the truncation floor (the truth's own projection on the model). Truth enters
 only the evaluation and the CRT end points (true ends + crt noise).
 
-  --bake out.npz  write the simulator map of the fit, check its interpolation error and that the
-                  simulator with it reproduces the field-free image of the exactly traced apparent track
+  --bake out.h5   write the simulator map of the fit (an HDF5 SCE map, calib.bake), check its interpolation error
+                  and that the simulator with it reproduces the field-free image of the exactly traced apparent track
 
 Run: python3 closure/cosmic/run_stage2.py --inputs 'out/s1_*.npy' --truth <truth.npz> --save s2.npz
 """
 import argparse
 import glob
+import os
 import re
 import time
 
@@ -99,19 +100,27 @@ def load_c(spec):
 
 
 def do_bake(c):
+    import tempfile
     import jax.numpy as jnp
-    from calib.bake import bake, check
+    from calib.bake import bake, check, read_map, write_map
     from tools.simulation import DetectorSimulator
     bake(MODEL, c, args.bake, h=args.bake_h, log=log)
     ch = check(MODEL, c, args.bake)
     log(f"[bake] interpolation error vs the exact model: |dD| p68 {ch['D'][0] * 1e3:.1f} um max {ch['D'][1] * 1e3:.1f} um | "
         f"|dE| p68 {ch['E'][0]:.3f} V/cm max {ch['E'][1]:.2f} V/cm")
     # frame check: simulator(true track, baked D, nominal E) == simulator(no SCE, exactly traced apparent track)
-    z = dict(np.load(args.bake)); z['E'] = np.zeros_like(z['E']); z['E'][0] = C.E0
+    z = read_map(args.bake)
+    if not np.all(np.isfinite(z['D'])):
+        log('[bake] frame check skipped: the map has non-finite D (the simulator refuses it)'); return
+    z['E'] = np.zeros_like(z['E']); z['E'][..., 0] = C.E0
+    tmpd = tempfile.mkdtemp()
+    nominal_E = write_map(os.path.join(tmpd, 'nominal_E.h5'), z['D'], z['E'], z['lo'], z['step'], z['v0'])
     NSEG = 1620; rngb = np.random.RandomState(11); worst = 0.
     DEDX_CHECK = float(MUON.dedx_along(np.log(C.SPECTRUM['median']), 0.))   # MeV/cm: a muon at the spectrum's median (any value works)
     sims = [DetectorSimulator(C.wire_cfg(), total_pad=NSEG, include_track_hits=False, differentiable=True, n_segments=NSEG,
-                              segment_mask_margin_cm=5.0, **kw) for kw in ({'sce': z}, {})]
+                              segment_mask_margin_cm=5.0, **kw)
+            for kw in ({'include_electric_dist': True, 'electric_dist_path': nominal_E}, {})]
+    os.remove(nominal_E); os.rmdir(tmpd)
     for t in range(4):
         a, b = MODEL.lo + rngb.uniform(0.05, 0.95, 3) * MODEL.L, MODEL.lo + rngb.uniform(0.05, 0.95, 3) * MODEL.L
         rt = a + np.linspace(0, 1, NSEG)[:, None] * (b - a); ra = rt + MODEL.D(c, rt)

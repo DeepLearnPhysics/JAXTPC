@@ -8,7 +8,7 @@ edge; calib/frame.py builds it from the detector config; the collected charge ev
            a summary (hits, covariance, charge ruler)                       calib/stage1.py
   stage2   all muons: the potential-model coefficients c by profiled Gauss-Newton, with per-muon
            track, ruler and multiple-scattering nuisances                   calib/stage2.py
-  bake     c -> tools/sce.py map (D, E on a grid) for the simulator, plus the inverse
+  bake     c -> the simulator's HDF5 SCE map (D, E on a grid), plus the inverse
            (apparent -> true) for reconstruction                             calib/bake.py
 
 The field model (calib/potential.py) is a potential, zero on the six faces, whose drift lines

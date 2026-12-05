@@ -25,7 +25,7 @@ Modified Box inverse, used by the generator to ask the simulator for a charge.
 | stage 1 | `calib.stage1` | per muon, no field: Levenberg-Marquardt fit of the apparent curve (a natural spline: ends + transverse node offsets) and of the charge per group of deposits to the three wire images, on the exact chi2 of the correlated noise (`calib.banded_gn`). `summarize` turns a fit into points with covariance, a cumulative-charge ruler and the sensitivities to the simulator globals |
 | hit start | `calib.hitinit` | a truth-free stage-1 start: affine wire/tick maps probed from the simulator, thresholded hits, a robust polyline |
 | stage 2 | `calib.stage2` | all muons: Gauss-Newton over the potential coefficients (`calib.potential`, zero on the six faces, drift lines traced by `calib.trace`), with per-muon track, ruler and multiple-scattering nuisances, the Laplace marginal over the scattering, each muon's momentum from its scattering (`Stage2.momentum_update`, `calib.mcs`: Laplace posterior updated inside the fit), and the globals (lifetime, velocity, diffusions, gain, recombination) |
-| bake | `calib.bake` | the fitted field to a `tools/sce.py` map (`D`, `E`), plus the inverse map for reconstruction |
+| bake | `calib.bake` | the fitted field to the simulator's HDF5 SCE map (one `shared` local-frame map: `efield_map` = E, `drift_correction_map` = [Dx/v0, Dy, Dz]), plus the inverse map `calib/Dinv` for reconstruction. Where drift lines do not reach the anode D is non-finite; bake warns, and the simulator refuses such a map |
 
 `calib.truth` makes the closure's truth (Poisson field of a space-charge density, traced to the
 anode); `calib.muon` holds the momentum grid of a spectrum, CSDA energy loss, scattering and the

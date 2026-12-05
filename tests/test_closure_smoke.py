@@ -49,15 +49,17 @@ def test_stage1_stage2_bake(tmp_path):
     Rr = np.load(out1r, allow_pickle=True).item()
     assert sorted(Rr) == [0, 1] and '2 muons kept' in logr and ' it 0: chi2' not in logr, logr[-2000:]
     assert all(np.array_equal(Rr[i]['fit']['theta'], R[i]['fit']['theta']) for i in R)
-    out2, bake = os.path.join(tmp, 's2.npz'), os.path.join(tmp, 'map.npz')
+    out2, bake = os.path.join(tmp, 's2.npz'), os.path.join(tmp, 'map.h5')
     log2 = _run(['run_stage2.py', '--inputs', os.path.join(tmp, 's1_*.npy'), '--truth', truth, '--pot-deg', '3',
                  '--iters', '3', '--save', out2, '--bake', bake, '--bake-h', '20'], tmp)
     z = np.load(out2)
     assert len(z['gnames']) == 7 and np.all(np.isfinite(z['phi'])) and np.all(np.isfinite(z['c'])), log2[-2000:]
     assert 'converged' in z.files and '[converged]' in log2           # the guard's status (either value: 3 iterations)
-    m = np.load(bake)
+    from calib.bake import read_map
+    m = read_map(bake)                     # the simulator's HDF5 SCE map (shared, local frame) + the inverse
     # two muons leave the field unconstrained: in a few corners the fit reverses it and drift lines do not reach the anode
-    assert {'D', 'E', 'lo', 'step', 'v0'} <= set(m.files) and np.isfinite(m['D']).mean() > 0.9
+    assert {'D', 'E', 'lo', 'step', 'v0', 'Dinv'} <= set(m) and np.isfinite(m['D']).mean() > 0.9
+    assert '[bake] simulator with the map vs field-free' in log2 or 'frame check skipped' in log2
 
 
 @pytest.mark.slow
