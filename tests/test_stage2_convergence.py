@@ -2,8 +2,9 @@
 
 chi2(c) = (c - c*)' A (c - c*), so accumulate returns F = A, g = -A (c - c*) (gn's convention: step newton_step(F + P,
 g - P c)). The status (gn_check) is judged in the step's own system (Jacobi-scaled, curvature floored at EIG_FLOOR):
-converged iff the decrement fell below gn_tol and the globals' Schur block is well conditioned. A field mode below the
-floor is a warning whatever its sign (its sign is float32 noise); a global combination below the floor blocks.
+converged iff the decrement fell below gn_tol and the globals are determined given the field (their Schur block of the
+scaled system, not rescaled, has min eigenvalue >= EIG_FLOOR). A field mode below the floor is a warning whatever its
+sign (its sign is float32 noise); a global combination below the floor, alone or together with the field, blocks.
 """
 from types import SimpleNamespace
 
@@ -81,6 +82,20 @@ def test_degenerate_global_pair_blocks():
     A = np.diag([3.0, 4, 5, 6, 0, 0]); A[4:, 4:] = 10 * np.ones((2, 2)); A[4:, 4:] += 1e-9 * np.eye(2)
     st = gn_check(A, 0.1, 1.0, K, gnames=['gain', 'alpha'])
     assert not st['converged'] and st['schur_min_eig'] < EIG_FLOOR
+
+
+@pytest.mark.parametrize('K,G,tied', [(1, 1, 0), (3, 3, 1)])
+def test_global_degenerate_with_the_field_blocks(K, G, tied):
+    """a global correlated 1 - 1e-14 with a field coefficient (review r3): undetermined given the field, NOT converged,
+    although its own curvature and its correlations with the other globals are fine. The field alone is determined, so
+    there is no field warning."""
+    n = K + G; r = 1 - 1e-14
+    A = np.eye(n); A[0, K + tied] = A[K + tied, 0] = r
+    st = gn_check(A, 0.1, 1.0, K, gnames=[f'g{j}' for j in range(G)])
+    assert not st['converged'] and st['schur_min_eig'] < EIG_FLOOR and st['schur_top'] == f'g{tied}', st
+    assert st['n_floor_field'] == 0
+    A[0, K + tied] = A[K + tied, 0] = 0.9                                  # correlated, but determined
+    assert gn_check(A, 0.1, 1.0, K)['converged']
 
 
 def test_iteration_limit_not_converged():

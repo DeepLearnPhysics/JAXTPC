@@ -38,10 +38,10 @@ python3 iterate.py --name it --start-s1 --n-muons 1000 --s1-args '--truth truth.
   after every accepted field step; a data-only cut of
   stage-1 fits whose image chi2 exceeds the noise expectation by more than 7 sd (`--excess-sd`);
   after the fit, muons with chi2/dof > 3 dropped and the fit redone (`--chi2-cut`). The fit reports
-  `[converged] yes` only if it stopped on a Newton decrement below `--gn-tol` and the globals' block
-  (their Schur complement in the Jacobi-scaled normal matrix) has its smallest eigenvalue >= the step's
-  floor `EIG_FLOOR` (1e-6). Field modes below the floor are a warning, not a failure: the step floors
-  them, so their sign is float32 noise. Saved in the `--save` file as `converged`, `conv_reason`,
+  `[converged] yes` only if it stopped on a Newton decrement below `--gn-tol` and the globals are determined
+  given the field (their Schur complement in the Jacobi-scaled normal matrix, not rescaled, has its smallest
+  eigenvalue >= the step's floor `EIG_FLOOR`, 1e-6). Field-only directions below the floor are a warning,
+  not a failure: the step floors them, so their sign is float32 noise. Saved in the `--save` file as `converged`, `conv_reason`,
   `conv_warning`, `newton_dec`, `schur_min_eig`, `n_floor_field`.
 - Stage 1 at a fit velocity other than the generator's (`--fit-scale velocity_cm_us=s`): the start
   (and truth) curve is placed in the fit model's apparent frame (x stretched by s) and the volume mask

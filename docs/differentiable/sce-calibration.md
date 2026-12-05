@@ -55,9 +55,11 @@ generator. `run_stage2.py`: the seven globals above, momentum by Laplace inside 
 (updated after every accepted field step), muons dropped whose stage-1 image chi2 exceeds the noise
 expectation by more than 7 sd (`--excess-sd`, data only) and, after the fit, those with chi2/dof
 above 3. A stage-2 fit counts as converged (`Stage2.gn_status`, `calib.stage2.gn_check`) only if it stopped on a
-Newton decrement below `gn_tol` (measured in the step's own, floored system) and the globals are determined: their
-Schur complement in the Jacobi-scaled F + prior (field block floored at `1e-6`) has its smallest eigenvalue, after
-rescaling by its own diagonal, at or above `1e-6`. Field modes below the floor give a warning, not a failure: the
+Newton decrement below `gn_tol` (measured in the step's own, floored system) and the globals are determined given the
+field: their Schur complement S in the Jacobi-scaled F + prior (field block floored at `1e-6`) has its smallest
+eigenvalue at or above `1e-6`. In that system S_jj = 1 - R_j^2, the fraction of global j's curvature the field does not
+explain, so a global degenerate with the field fails the test as well as one degenerate with other globals.
+Field-only directions below the floor (eigenvalues of the scaled field block) give a warning, not a failure: the
 step floors them, so their sign is float32 noise and they move only as far as the floor allows. A non-finite or
 non-positive decrement stops the fit as `no descent`. `iterate.py` alternates stage 2 and a re-linearised stage 1
 until the stage-1 globals (lifetime, velocity, diffusions) each move by less than 1/3 sd and that stage 2

@@ -325,40 +325,40 @@ def gn_check(A, dec, gn_tol, K, stop='decrement', gnames=()):
     dec < gn_tol; 'line search': no decrease down to t 1/64; 'iterations': the limit; 'no descent': a non-positive or
     non-finite decrement).
     The test lives in the system the step is solved in (Stage2.newton_step): Jacobi-scaled A in float64, curvature
-    eigenvalues below EIG_FLOOR treated as the floor. Converged iff stop == 'decrement', 0 <= dec < gn_tol and the globals'
-    Schur block is well conditioned: S = A_gg - A_gf A_ff^-1 A_fg of the scaled A (A_ff's eigenvalues floored, as in the
-    step), rescaled by its own diagonal, with smallest eigenvalue >= EIG_FLOOR (a global combination with relative
-    curvature below the floor is undetermined). Scaled eigenvalues of A below the floor whose mode lies mostly on the field (globals weight
-    |v[K:]|^2 <= 0.5: e.g. an unconstrained corner of the field with few muons; its sign there is float32 noise) do not
-    block convergence: they are reported in `warning`.
-    Returns a dict: converged, reason, warning, stop, newton_dec, min_eig (scaled A), n_floor_field (field modes below
-    the floor), schur_min_eig (rescaled globals Schur block; inf without globals), schur_top (its weakest global)."""
+    eigenvalues below EIG_FLOOR treated as the floor. Converged iff stop == 'decrement', 0 <= dec < gn_tol and the globals
+    are determined given the field: S = A_gg - A_gf A_ff^-1 A_fg of the scaled A (A_ff's eigenvalues floored at EIG_FLOOR)
+    has smallest eigenvalue >= EIG_FLOOR. In the scaled system S_jj = 1 - R_j^2, the fraction of global j's curvature the
+    field does not explain, so a global degenerate with the field or with other globals fails the test. Field-only
+    directions below the floor (eigenvalues of the scaled A_ff: e.g. an unconstrained corner of the field with few muons;
+    their sign is float32 noise) do not block convergence: they are reported in `warning`.
+    Returns a dict: converged, reason, warning, stop, newton_dec, min_eig (scaled A), n_floor_field (scaled A_ff eigenvalues
+    below the floor), schur_min_eig (globals Schur block of the scaled A; inf without globals), schur_top (its weakest
+    global)."""
     A = np.asarray(A, np.float64); A = 0.5 * (A + A.T); n = len(A)
     d = np.sqrt(np.abs(np.diag(A))); d = np.where(d > 0, d, 1.)
-    ev, V = np.linalg.eigh(A / np.outer(d, d))
-    lo = ev < EIG_FLOOR; wg = np.sum(V[K:] ** 2, 0)
-    fl = lo & (wg <= 0.5)                                     # near-null field modes
+    As = A / np.outer(d, d)
+    ev = np.linalg.eigvalsh(As)
+    wf, Uf = np.linalg.eigh(As[:K, :K])
+    fl = wf < EIG_FLOOR                                       # field-only directions below the floor
     names = list(gnames) + [f'g{j}' for j in range(len(gnames), n - K)]
     sch, stop_g = np.inf, ''
-    if n > K:                                                 # S = A_gg - A_gf A_ff^-1 A_fg (scaled; A_ff's floor as the step's)
-        As = A / np.outer(d, d); wf, Uf = np.linalg.eigh(As[:K, :K])
+    if n > K:                                                 # S = A_gg - A_gf A_ff^-1 A_fg (scaled; A_ff floored as in the step)
         X = Uf.T @ As[:K, K:]; S = As[K:, K:] - X.T @ (X / np.maximum(wf, EIG_FLOOR)[:, None]); S = 0.5 * (S + S.T)
-        s_ = np.sqrt(np.abs(np.diag(S))); s_ = np.where(s_ > 0, s_, 1.)
-        w_, U_ = np.linalg.eigh(S / np.outer(s_, s_)); sch = float(w_[0]); stop_g = names[int(np.argmax(np.abs(U_[:, 0])))]
+        w_, U_ = np.linalg.eigh(S); sch = float(w_[0]); stop_g = names[int(np.argmax(np.abs(U_[:, 0])))]
     schur_ok = sch >= EIG_FLOOR
     why = []
     if stop == 'iterations': why.append('iteration limit reached')
     if stop == 'line search': why.append('line search found no decrease')
     if stop == 'no descent': why.append(f'Newton decrement {dec:.4g} not positive')
-    if not schur_ok: why.append(f'globals Schur block ill-conditioned: min rescaled eigenvalue {sch:.3g} < {EIG_FLOOR:g} '
-                                f'(weakest: {stop_g})')
+    if not schur_ok: why.append(f'globals not determined given the field: min eigenvalue of their Schur block {sch:.3g} '
+                                f'< {EIG_FLOOR:g} (weakest: {stop_g})')
     conv = stop == 'decrement' and bool(np.isfinite(dec)) and 0 <= dec < gn_tol and schur_ok
     if conv: why = [f'Newton decrement {dec:.4g} < {gn_tol:g}, globals Schur block well conditioned (min {sch:.3g})']
     warn = ''
     if fl.any():
-        j = int(np.where(fl)[0][0]); top = int(np.argmax(np.abs(V[:, j])))
-        warn = (f'{int(fl.sum())} field mode(s) below the curvature floor {EIG_FLOOR:g} (min scaled eigenvalue {ev[j]:.3g}, '
-                f'largest entry ' + (f'c{top}' if top < K else names[top - K]) + '): undetermined by the data and the prior')
+        top = int(np.argmax(np.abs(Uf[:, 0])))
+        warn = (f'{int(fl.sum())} field mode(s) below the curvature floor {EIG_FLOOR:g} (min scaled eigenvalue {wf[0]:.3g}, '
+                f'largest entry c{top}): undetermined by the data and the prior')
     return dict(converged=bool(conv), reason='; '.join(why), warning=warn, stop=stop, newton_dec=float(dec),
                 min_eig=float(ev[0]), n_floor_field=int(fl.sum()), schur_min_eig=sch, schur_top=stop_g)
 
