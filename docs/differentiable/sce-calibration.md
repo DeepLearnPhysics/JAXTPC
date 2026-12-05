@@ -7,18 +7,29 @@ synthetic truth lives in `closure/cosmic/` (its `README.md` has the commands).
 
 ## Pipeline
 
-Frame F (cm): `x` = distance from the anode, `y` centred, `z` in `[0, LZ]`; one drift volume with
-its anode at global `x = 0` and `drift_direction = +1`.
+Frame F (cm): `x` = distance from the anode, `y` centred, `z` from the volume's low `z` edge, in
+`[0, LZ]`; one drift volume. `calib.frame.Frame` builds it from the volume's `geometry` in the detector
+config (`ranges`, `drift_direction`), so no placement is assumed.
+
+Physics inputs are passed explicitly, never defaulted: the recombination parameters
+(`calib.charge.recomb_params(cfg, model)`, the simulator's `create_sim_params`), the nominal field `E0`
+(`PotModel`, `Truth`, `summarize`), the momentum spectrum at the box entry (`Stage2(spectrum=...)`; its
+log-momentum grid is `calib.muon.l_grid(spectrum)`), the Landau ruler variance `kappa` (`Stage1`,
+`Stage2`, the generators) and the noise kernel truncation (`Noise(taps_tol)`). The closure defines them
+once in `closure/cosmic/common.py`. The collected charge is one formula everywhere,
+`calib.charge.collected` (the simulator's `compute_quanta`); `deposit_for_charge` is its closed-form
+Modified Box inverse, used by the generator to ask the simulator for a charge.
 
 | step | module | what it does |
 |---|---|---|
 | stage 1 | `calib.stage1` | per muon, no field: Levenberg-Marquardt fit of the apparent curve (a natural spline: ends + transverse node offsets) and of the charge per group of deposits to the three wire images, on the exact chi2 of the correlated noise (`calib.banded_gn`). `summarize` turns a fit into points with covariance, a cumulative-charge ruler and the sensitivities to the simulator globals |
 | hit start | `calib.hitinit` | a truth-free stage-1 start: affine wire/tick maps probed from the simulator, thresholded hits, a robust polyline |
-| stage 2 | `calib.stage2` | all muons: Gauss-Newton over the potential coefficients (`calib.potential`, zero on the six faces, drift lines traced by `calib.trace`), with per-muon track, ruler and multiple-scattering nuisances, the Laplace marginal over the scattering, each muon's momentum from its scattering (`calib.mcs`, Laplace posterior updated inside the fit), and the globals (lifetime, velocity, diffusions, gain, recombination) |
+| stage 2 | `calib.stage2` | all muons: Gauss-Newton over the potential coefficients (`calib.potential`, zero on the six faces, drift lines traced by `calib.trace`), with per-muon track, ruler and multiple-scattering nuisances, the Laplace marginal over the scattering, each muon's momentum from its scattering (`Stage2.momentum_update`, `calib.mcs`: Laplace posterior updated inside the fit), and the globals (lifetime, velocity, diffusions, gain, recombination) |
 | bake | `calib.bake` | the fitted field to a `tools/sce.py` map (`D`, `E`), plus the inverse map for reconstruction |
 
 `calib.truth` makes the closure's truth (Poisson field of a space-charge density, traced to the
-anode); `calib.muon` holds the muon spectrum, CSDA energy loss and scattering;
+anode); `calib.muon` holds the momentum grid of a spectrum, CSDA energy loss, scattering and the
+Moyal ruler factor;
 `calib.drift.drift_velocity(E, T)` is LArSoft's drift velocity (below).
 
 ## Numerics
@@ -33,8 +44,12 @@ anode); `calib.muon` holds the muon spectrum, CSDA energy loss and scattering;
   decrement stops the fit as a failure.
 - **Trust region.** The charge model's own globals (gain, recombination) move at most
   `glob_step` (0.1, logarithmic) per step: Levenberg-Marquardt damping on their block.
-- **Lifetime.** Its image information is float32 residue after stage 1's free group charges
-  absorb it (`NO_IMAGE`); stage 2 takes it from the charge rows only.
+- **Lifetime.** Stage 1's free group charges absorb its image information (`NO_IMAGE`): on the
+  50-muon closure set the profiled-to-unprofiled ratio S_ll/Hpp_ll is 3.3e-6 summed (float64 Gram
+  sensitivity) and does not grow with the track's drift extent; stage 2 takes it from the charge rows only.
+- **Trace guards.** `calib.trace` holds `Ex >= 0.2 E0` in the slope and clips `|E|` to
+  `[0.2, 10] E0` for the velocity (`EX_MIN`, `EM_MIN`, `EM_MAX`): only unconstrained corners or lines
+  ending on the field cage reach them.
 - **Precision.** The closure scripts call `common.full_precision()` (float32 matmuls, not TF32):
   TF32 corrupts the stage-2 normal matrix in its weak directions. `calib` itself sets no global
   JAX configuration.
@@ -44,14 +59,14 @@ anode); `calib.muon` holds the muon spectrum, CSDA energy loss and scattering;
 `calib.drift.drift_velocity(E_Vcm, T)` follows LArSoft `DetectorPropertiesStandard::DriftVelocity`
 (Walkowiak form, ICARUS parameters): linear `E * uFit(T)` below `xFit(T)` (84 V/cm at 89 K), the
 ICARUS fit above. `T` is required. LArSoft's blend to the Walkowiak parameters above 619 V/cm is not
-implemented (the ICARUS fit is used there). The closure uses `T = 89 K`, where
-`drift_velocity(500, 89) = 0.154426 cm/us` is the configured velocity.
+implemented (the ICARUS fit is used there). The closure uses `T = 89 K` and configures the velocity
+as `drift_velocity(500, 89)` (0.154426 cm/us).
 
 ## Closure defaults
 
 `run_stage1.py`: 12960 deposits per muon, 24 per charge group, coarse-to-fine nodes 20, 7.5,
-2.5 cm with 30 iterations at the last level, Modified Box recombination at the local field in the
-generator. `run_stage2.py`: the seven globals above, momentum by Laplace inside the fit
+2.5 cm with 30 iterations at the last level, the config's Modified Box recombination at the local
+field in the generator. `run_stage2.py`: the seven globals above, momentum by Laplace inside the fit
 (updated after every accepted field step), muons dropped whose stage-1 image chi2 exceeds the noise
 expectation by more than 7 sd (`--excess-sd`, data only) and, after the fit, those with chi2/dof
 above 3. A stage-2 fit counts as converged (`Stage2.gn_status`, `calib.stage2.gn_check`) only if it stopped on a

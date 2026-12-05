@@ -3,20 +3,24 @@
 The library is `calib/` (docs: *Differentiable & reco > SCE calibration*). This directory runs it on a
 synthetic truth: one 200 x 400 x 500 cm wire volume (`common.py`), the textbook space-charge density
 solved exactly (`calib.truth`), cosmic muons with the CSDA energy loss and scattering of a
-log-normal momentum spectrum (`calib.muon`).
+log-normal momentum spectrum (`calib.muon`). `common.py` defines the closure's physics inputs once
+(nominal field `E0`, temperature `T_K` and the velocity computed from them, the momentum spectrum
+`SPECTRUM`, the Landau ruler `KAPPA`, the frame `FRAME` from the config's geometry); the scripts pass
+them to the generators and both stages.
 
 | file | role |
 |---|---|
 | `run_stage1.py` | generate muons through the truth, render their images with noise, fit each (`calib.stage1`) |
 | `run_stage2.py` | fit the field and the globals from stage-1 outputs (`calib.stage2`), compare with the truth, bake a map |
 | `iterate.py` | the Slurm driver: stage 1 array, stage 2, then stage 1 re-linearised at the fitted simulator globals, until those globals stop moving and stage 2 converged |
-| `summaries.py` | stage-1 outputs to stage-2 inputs, cached next to each file (`<stem>.sum8.npy`) |
+| `summaries.py` | stage-1 outputs to stage-2 inputs, cached next to each file (`<stem>.sum9.npy`) |
+| `muons.py` | the true muon paths (chord, momentum, scattering), shared by `run_stage1.py` and `gen_ideal.py` |
 | `gen_ideal.py` | ideal stage-2 inputs straight from the generator (no image, no stage 1; used by the stage-2 tests) |
 
 ```bash
 cd closure/cosmic
 # truth field (once): E on a 1.25 cm grid
-python3 -c "from calib.truth import make_field; make_field('truth.npz')"
+python3 -c "import common as C; from calib.truth import make_field; make_field('truth.npz', box=C.BOX, E0=C.E0)"
 # stage 1 (20 muons per array task) at --start-scale, stage 2, re-linearised stage 1, ... until converged
 python3 iterate.py --name it --start-s1 --n-muons 1000 --s1-args '--truth truth.npz' --s2-args '--truth truth.npz' \
     --s1-res '<sbatch resources>' --s2-res '<sbatch resources>' [--sif <container>] --out-dir out/it --log-dir out/logs
@@ -30,7 +34,7 @@ python3 iterate.py --name it --start-s1 --n-muons 1000 --s1-args '--truth truth.
 
 - Stage 1: 12960 deposits per muon (`--nseg`), 24 per charge group (`--group`), nodes coarse to fine
   20, 7.5, 2.5 cm (`--coarse-cm`, `--node-cm`), 30 LM iterations at the last level (`--iters-final`);
-  the generator recombines by Modified Box at the local field. Start at the true apparent curve with
+  the generator recombines by the config's Modified Box at the local field. Start at the true apparent curve with
   1 mm jitter (`--start truth`) or truth-free from the image hits (`--start hits`; a 1D image-chi2
   scan of the ends adds a second start, `--no-end-scan` to skip it).
 - Stage 2: potential degree 16 (K = 969); the globals lifetime, velocity, both diffusions, gain,
