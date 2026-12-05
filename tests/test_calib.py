@@ -243,6 +243,40 @@ def test_collected_is_modified_box_and_deposit_for_charge_inverts_it():
         collected(de, dx, E, recomb_params(cfg, 'emb'))
     with pytest.raises(ValueError):
         deposit_for_charge(Q, dx, E, recomb_params(cfg, 'emb'))
+    rb = recomb_params(cfg, 'birks')                     # Birks: the simulator's survival function
+    ref = de * float(rb.A_birks) / (1 + float(rb.k_birks) * (de / dx) / (float(rb.density) * E / 1000.))
+    np.testing.assert_allclose(np.asarray(collected(de, dx, E, rb), np.float64), ref, rtol=2e-5)
+
+
+def test_bake_map_is_the_simulators_map(tmp_path):
+    """calib.bake.write_map -> the simulator's HDF5 shared map: read_map returns D, E, Dinv; the simulator's loader takes
+    it, and its drift time at a runtime velocity v is (x + Dx) / v, its landing shift (Dy, Dz), its field E."""
+    from calib.bake import write_map, read_map
+    from tools.efield_distortions import load_sce_maps_local, stack_sce_maps, make_sce_fn
+    from test_sce import sce_cfg, volumes_of
+    rng = np.random.RandomState(0)
+    shape, v0, E0 = (4, 5, 5), 0.156, 500.
+    D = rng.normal(scale=0.5, size=shape + (3,)); E = (np.array([E0, 0, 0]) + rng.normal(scale=20., size=shape + (3,)))
+    Dinv = -D
+    lo, step = np.array([0., -20., -20.]), np.array([20. / 3, 10., 10.])
+    p = write_map(str(tmp_path / 'm.h5'), D, E, lo, step, v0, Dinv)
+    m = read_map(p)
+    np.testing.assert_allclose(m['D'], D, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(m['E'], E, rtol=1e-6)
+    np.testing.assert_allclose(m['Dinv'], Dinv, rtol=1e-6)
+    assert m['v0'] == pytest.approx(v0)
+    vols = volumes_of(sce_cfg(two_volumes=False))
+    sm = stack_sce_maps(load_sce_maps_local(p, vols), v0)
+    vs = jax.tree_util.tree_map(lambda a: a[0], sm.volumes)
+    nodes = np.stack(np.meshgrid(*[lo[i] + step[i] * np.arange(shape[i]) for i in range(3)], indexing='ij'), -1)
+    pos = jnp.asarray(nodes.reshape(-1, 3), jnp.float32)
+    v = 0.16
+    out = make_sce_fn(sm.maps, vs, E0)(pos, v)
+    Dr = D.reshape(-1, 3)
+    np.testing.assert_allclose(pos[:, 0] / v + np.asarray(out.drift_time_corr_us), (pos[:, 0] + Dr[:, 0]) / v, rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(np.asarray(out.drift_yz_corr_cm), Dr[:, 1:], atol=1e-5)
+    Eg = E.reshape(-1, 3) * np.array([-vols[0].drift_direction, 1, 1])          # bake's E is local (frame F)
+    np.testing.assert_allclose(np.asarray(out.efield_correction) * E0, Eg, rtol=1e-5, atol=1e-3)
 
 
 @pytest.mark.parametrize('dd', [1, -1])
