@@ -2,9 +2,8 @@
 
 Reports the achieved field error (|D_fit - D_true| on a 12x16x20 grid, p68 and max), the
 estimator's CRLB, and the truncation floor (the truth's own projection on the model). Truth enters
-only the evaluation, the CRT end points (true ends + crt noise) and --gen.
+only the evaluation and the CRT end points (true ends + crt noise).
 
-  --gen N         ideal inputs straight from the generator (no image, no stage 1; fit --globals gain,alpha,beta)
   --bake out.npz  write the simulator map of the fit, check its interpolation error and that the
                   simulator with it reproduces the field-free image of the exactly traced apparent track
 
@@ -26,27 +25,13 @@ from calib.truth import Truth
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--inputs', nargs='+', default=[], help='run_stage1 outputs (globs, in order: a muon id in several inputs takes the last one)')
-ap.add_argument('--gen', type=int, default=0, help='ideal inputs for this many muons straight from the generator (gen_ideal; no stage 1, '
-                'so no simulator-global sensitivities: use --globals gain,alpha,beta or "")')
-ap.add_argument('--gen-seed', type=int, default=0, help='generator seed')
-ap.add_argument('--gen-field', default='model', choices=['model', 'truth'], help='--gen: D and |E| from the truth projection on the model or the truth')
-ap.add_argument('--gen-mcs', type=float, default=1.0, help='--gen: scale of the multiple scattering')
-ap.add_argument('--gen-landau', default='moyal', choices=['none', 'moyal', 'gauss'], help='--gen: charge fluctuations of the ruler, variance --kappa per cm')
-ap.add_argument('--gen-smooth', action='store_true', help='--gen: points as stage 1 delivers them (its spline fit of the curve; stage 2 then models the smoothing)')
-ap.add_argument('--gen-noise', action=argparse.BooleanOptionalAction, default=True, help='--gen: point noise N(0, Cy) on the ideal points (the Cy they declare)')
-ap.add_argument('--gen-sd-um', type=float, default=24.0, help='transverse point sd of the ideal summaries')
-ap.add_argument('--exclude', type=int, nargs='*', default=[], help='muon ids to drop')
-ap.add_argument('--exclude-file', default='', help='file of muon ids to drop (whitespace separated)')
 ap.add_argument('--only-file', default='', help='file of muon ids to keep (whitespace separated); others dropped')
-ap.add_argument('--hit-cm', type=float, default=2.5, help='--gen: ideal point spacing (as stage 1: one point per 2.5 cm knot interval)')
 ap.add_argument('--pot-deg', type=int, default=16)
 ap.add_argument('--floor-um', type=float, default=1.0, help='isotropic point-error floor (float32 conditioning; the stage-1 transverse modes are >= ~0.3 um)')
 ap.add_argument('--kappa', type=float, default=0.048)
 ap.add_argument('--crt', type=float, default=4.0)
 ap.add_argument('--prior', type=float, default=50.0, help='mm per unit-RMS field mode')
-ap.add_argument('--no-recomb', action='store_true', help='collected charge at the nominal field (no |E| dependence)')
 ap.add_argument('--recomb', default='modified_box', choices=['modified_box', 'emb'], help="stage 2's charge model: the simulator's recombination")
-ap.add_argument('--charge-w', type=float, default=1.0, help='weight of the charge rows (0: charge unused, along-track positions free)')
 ap.add_argument('--iters', type=int, default=12, help='max GN iterations (stops earlier at --gn-tol)')
 ap.add_argument('--gn-tol', type=float, default=1.0)
 ap.add_argument('--track-passes', type=int, default=3)
@@ -54,24 +39,18 @@ ap.add_argument('--track-tol', type=float, default=0.1)
 ap.add_argument('--chi2-cut', type=float, default=3., help='drop muons with chi2/dof above this after the fit, refit (0: off)')
 ap.add_argument('--excess-sd', type=float, default=7., help='drop muons whose stage-1 image chi2 exceeds its noise expectation by more than '
                 'this many sd (sqrt(2 pixels); data only: a failed stage-1 fit); 0: off')
-ap.add_argument('--subset', type=int, default=0, help='use the first N muons of a fixed random permutation of the ids (nested subsets)')
-ap.add_argument('--half', type=int, default=-1, help='0/1: alternate muons of the fixed permutation (disjoint halves)')
-ap.add_argument('--min-len', type=float, default=0., help='cm: drop muons with a shorter apparent length')
 ap.add_argument('--init', default='', help='file.npz:key:deg - start from a saved fit (nested basis)')
 ap.add_argument('--save', default='')
-ap.add_argument('--seed', type=int, default=0)
+ap.add_argument('--seed', type=int, default=0, help='seed of the CRT smearing of the data (--crt)')
 ap.add_argument('--truth', required=True, help='truth field (calib.truth.make_field)')
-ap.add_argument('--crt-noise', type=float, default=-1, help='cm: CRT smearing of the data (default: --crt)')
 ap.add_argument('--globals', default='lifetime_us,velocity_cm_us,diffusion_trans_cm2_us,diffusion_long_cm2_us,gain,alpha,beta',
                 help='comma list of global parameters fitted with the field (calib.stage2 globals_): SimParams '
                 'fields with stage-1 sensitivities (run_stage1 --sens), gain, recombination parameters (alpha, beta; EMB: beta_90, R); "": none')
 ap.add_argument('--glob-sd', type=float, default=1.0, help='prior sd of each global (relative change)')
 ap.add_argument('--glob-step', type=float, default=0.1, help='trust region: largest move of a charge global (gain, recombination; log) per Gauss-Newton step; 0: off')
 ap.add_argument('--glob-init', default='', help='start values of globals, e.g. gain=0.3,beta=-0.2 (others 0)')
-ap.add_argument('--glob-prior', default='', help='per-global prior centre:sd overriding N(0, glob_sd^2), e.g. gain=0.0488:1e-6 (sd 1e-6: frozen)')
 ap.add_argument('--bake', default='')
 ap.add_argument('--bake-h', type=float, default=2.5)
-ap.add_argument('--bake-only', action='store_true', help='bake the --init fit (no stage-1 data, no fit)')
 args = ap.parse_args()
 LX, LY, LZ = C.BOX
 _T = [time.time()]
@@ -143,52 +122,24 @@ def do_bake(c):
     log(f"[bake] simulator with the map vs field-free on the traced apparent track (4 tracks, 3 planes): max |dS|/max|S| {worst:.1e}")
 
 
-if args.bake_only:
-    do_bake(load_c(args.init)); raise SystemExit(0)
-
 # ---- stage-1 summaries (cached next to each file, closure/cosmic/summaries.py) + the closure's truth ----------------
 _T0 = time.time()
-exclude = set(args.exclude) | (set(int(v) for v in open(args.exclude_file).read().split()) if args.exclude_file else set())
 ONLY = set(int(v) for v in open(args.only_file).read().split()) if args.only_file else None
 files = list(dict.fromkeys(f for p in args.inputs for f in sorted(glob.glob(p)) if re.search(r'_\d+\.npy$', f)))   # in --inputs order (later inputs override ids)
 rng = np.random.RandomState(args.seed)
-MU, INVALID, NSHORT, NEXCESS = [], {}, 0, 0
+MU, INVALID, NEXCESS = [], {}, 0
 from summaries import load_all
 SUMS = {}
 for S_ in load_all(files, LZ, log=log): SUMS.update(S_)   # a muon id in several inputs: the last input's summary
 for i, sm in SUMS.items():
-    if i in exclude or (ONLY is not None and i not in ONLY): continue
+    if ONLY is not None and i not in ONLY: continue
     if isinstance(sm, str): INVALID.setdefault(sm, []).append(i); continue
     sm = dict(sm, id=i)
-    if sm['L_app'] < args.min_len: NSHORT += 1; continue
     if args.excess_sd > 0 and sm['xs_sd'] > args.excess_sd: NEXCESS += 1; continue
-    sm['crt'] = sm['rt_end'] + (args.crt if args.crt_noise < 0 else args.crt_noise) * rng.standard_normal((2, 3))
+    sm['crt'] = sm['rt_end'] + args.crt * rng.standard_normal((2, 3))
     MU.append(sm)
-if args.subset:
-    perm = {i: r for r, i in enumerate(np.random.RandomState(12345).permutation(100000))}
-    MU = sorted(MU, key=lambda m: perm[m['id']])[:args.subset]
-if args.half >= 0:
-    perm = {i: r for r, i in enumerate(np.random.RandomState(12345).permutation(100000))}
-    MU = sorted(MU, key=lambda m: perm[m['id']])[args.half::2]
-if args.gen:
-    import gen_ideal
-    if args.gen_field == 'truth': Dfn, Efn = PT.D, PT.emag                # the true field, or its model projection (positions and charge alike)
-    else: Dfn, Efn = (lambda r: MODEL.D(C_FLOOR, r)), (lambda r: np.linalg.norm(MODEL.E(C_FLOOR, r), axis=1).astype(np.float64))
-    for i in range(args.gen):
-        sm = gen_ideal.make(i, args.gen_seed, Dfn, Efn, mcs=args.gen_mcs, hit_cm=args.hit_cm, sd_um=args.gen_sd_um,
-                            landau=args.gen_landau, kappa=args.kappa, smooth=args.gen_smooth)
-        if args.gen_noise:
-            w_, V_ = np.linalg.eigh(sm['Cy']); sm['y'] = sm['y'] + (V_ @ (np.sqrt(np.clip(w_, 0, None)) * rng.standard_normal(len(w_)))).reshape(-1, 3)
-        sm['crt'] = sm['rt_end'] + (args.crt if args.crt_noise < 0 else args.crt_noise) * rng.standard_normal((2, 3))
-        MU.append(sm)
-    log(f"[gen] {len(MU)} ideal muons, generator seed {args.gen_seed}, field {args.gen_field}, scattering x{args.gen_mcs:g}, point sd {args.gen_sd_um:g} um, ruler fluctuations {args.gen_landau}")
-    pp = np.array([m['p'] for m in MU])
-    log(f"[gen] momentum from the spectrum: p pct 10,50,90 {np.round(np.percentile(pp, [10, 50, 90]), 2)} GeV, 1/sqrt(<1/p^2>) {1 / np.sqrt(np.mean(pp ** -2.)):.2f} GeV")
 N = len(MU)
 for why, ids in INVALID.items(): log(f'[stage1] {why}: dropped {len(ids)} muons {sorted(ids)}')
-if args.subset: log(f'[subset] first {N} muons of the fixed permutation')
-if args.half >= 0: log(f'[half] half {args.half}: {N} muons')
-if NSHORT: log(f'[min-len] apparent length < {args.min_len:.0f} cm: dropped {NSHORT} muons')
 if NEXCESS: log(f'[excess] stage-1 image chi2 excess > {args.excess_sd:g} sd: dropped {NEXCESS} muons')
 RECOMB = recomb_params(C.wire_cfg(), args.recomb)
 TM = dict(load=time.time() - _T0, mom=0.)
@@ -196,7 +147,6 @@ TM = dict(load=time.time() - _T0, mom=0.)
 
 _T1 = time.time()
 S2 = Stage2(MODEL, MU, RECOMB, args.recomb, kappa=args.kappa, crt_cm=args.crt, floor_um=args.floor_um, prior_mm=args.prior,
-            no_recomb=args.no_recomb, charge_w=args.charge_w,
             track_passes=args.track_passes, track_tol=args.track_tol, gn_tol=args.gn_tol,
             globals_=[v for v in args.globals.split(',') if v], glob_sd=args.glob_sd, glob_step=args.glob_step, log=log)
 TM['prepare'] = time.time() - _T1; _T2 = time.time()
@@ -207,12 +157,8 @@ if S2.G:
     _Sg = sum(m['Sg'] for m in S2.mu)
     log(f"[globals] {S2.gnames}: the images' own information alone, sd " + ' '.join(f'{1 / np.sqrt(v):.3g}' if v > 0 else 'inf' for v in np.diag(_Sg)))
 def _kv(spec): return {k: v for k, v in (kv.split('=') for kv in spec.split(',') if kv)}
-for nm, v in _kv(args.glob_prior).items():
-    ctr, sd = (float(x) for x in v.split(':')); i_ = K + S2.gnames.index(nm)
-    S2.c_prior[i_] = ctr; S2.prior[i_, i_] = 1 / sd ** 2
-    log(f"[globals] prior on {nm}: N({ctr:g}, {sd:g}^2)")
 log(f"[stage2] {N} muons from {len(files)} files; K = {K} (pot deg {args.pot_deg}); charge: {args.recomb} "
-    f"{'at the nominal field' if args.no_recomb else 'at the fitted field'}, weight {args.charge_w:g}, dE/dx from each muon's CSDA momentum; median point sd {np.median([np.sqrt(np.median(np.diag(m['Cy']))) for m in S2.mu]) * 1e4:.1f} um")
+    f"at the fitted field, dE/dx from each muon's CSDA momentum; median point sd {np.median([np.sqrt(np.median(np.diag(m['Cy']))) for m in S2.mu]) * 1e4:.1f} um")
 
 c_init = load_c(args.init) if args.init else np.zeros(K)
 if args.init: log(f"[init] {args.init}: field err p68 {err(c_init)[0]:.2f} mm")
