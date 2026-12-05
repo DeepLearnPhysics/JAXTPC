@@ -30,6 +30,23 @@ from tools.wires import (
 # E-field and angle computation
 # ============================================================================
 
+def safe_norm(v):
+    """|v| over the last axis, with a finite (zero) gradient at v = 0."""
+    s = jnp.sum(v ** 2, axis=-1)
+    pos = s > 0
+    return jnp.where(pos, jnp.sqrt(jnp.where(pos, s, 1.0)), 0.0)
+
+
+def track_field_angle(track, E):
+    """Angle in [0, pi/2] between a track direction and the field (sign of either ignored),
+    atan2(|t x E|, |t . E|) over the last axis: finite gradients for a track parallel to E
+    (arccos' derivative is infinite at |cos| = 1) and at E = 0 or t = 0 (angle 0 there)."""
+    sin_part = safe_norm(jnp.cross(track, E))
+    cos_part = jnp.abs(jnp.sum(track * E, axis=-1))
+    nonzero = (sin_part > 0) | (cos_part > 0)
+    return jnp.where(nonzero, jnp.arctan2(sin_part, jnp.where(nonzero, cos_part, 1.0)), 0.0)
+
+
 def compute_phi_drift(efield_correction, theta, phi, field_strength_Vcm):
     """Compute angle between track direction and local E-field.
 
@@ -42,7 +59,8 @@ def compute_phi_drift(efield_correction, theta, phi, field_strength_Vcm):
 
     Parameters
     ----------
-    efield_correction : (N, 3) dimensionless correction vector (E_local / |E_nominal|)
+    efield_correction : (N, 3) dimensionless field vector E / |E_nominal| in the GLOBAL
+        axis orientation (the same frame as theta/phi)
     theta : (N,) polar angle of track direction
     phi : (N,) azimuthal angle of track direction
     field_strength_Vcm : scalar, nominal E-field magnitude (V/cm)
@@ -51,20 +69,15 @@ def compute_phi_drift(efield_correction, theta, phi, field_strength_Vcm):
     -------
     phi_drift : (N,) angle between track and E-field in radians
     E_mag : (N,) local E-field magnitude in V/cm
+
+    The angle is ``track_field_angle``: finite gradients for a track parallel to E and at
+    E = 0 (where the angle is defined as 0; recombination is total there, so it has no effect).
     """
-    correction_mag = jnp.sqrt(jnp.sum(efield_correction ** 2, axis=-1))
-    E_mag = field_strength_Vcm * correction_mag
-
-    E_hat = efield_correction / jnp.maximum(correction_mag, 1e-10)[:, None]
-
-    track_x = jnp.sin(theta) * jnp.cos(phi)
-    track_y = jnp.sin(theta) * jnp.sin(phi)
-    track_z = jnp.cos(theta)
-
-    cos_phi = jnp.abs(
-        track_x * E_hat[:, 0] + track_y * E_hat[:, 1] + track_z * E_hat[:, 2])
-    phi_drift = jnp.arccos(jnp.clip(cos_phi, 0.0, 1.0))
-    return phi_drift, E_mag
+    E_mag = field_strength_Vcm * safe_norm(efield_correction)
+    track = jnp.stack([jnp.sin(theta) * jnp.cos(phi),
+                       jnp.sin(theta) * jnp.sin(phi),
+                       jnp.cos(theta)], axis=-1)
+    return track_field_angle(track, efield_correction), E_mag
 
 
 # ============================================================================
