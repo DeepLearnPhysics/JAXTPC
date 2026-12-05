@@ -176,3 +176,46 @@ def test_newton_step_floors_negative_curvature():
     assert y[0] * bs[0] > 0                                            # descent along the negative direction
     np.testing.assert_allclose(y[0], bs[0] / EIG_FLOOR, rtol=1e-6)
     np.testing.assert_allclose(y[1:], bs[1:] / w[1:], rtol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# stage-2 charge model: recombination parameters and the track-field angle
+# ---------------------------------------------------------------------------
+
+def _raw_cfg():
+    import os, yaml
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'config', 'cubic_wireplane_config.yaml')) as f:
+        return yaml.safe_load(f)
+
+
+def test_recomb_params_from_create_sim_params():
+    """calib.stage2.recomb_params = tools.config.create_sim_params's, as float32; a missing parameter raises."""
+    from calib.stage2 import recomb_params
+    from tools.config import create_sim_params
+    cfg = _raw_cfg()
+    for model in ('modified_box', 'emb'):
+        rp, ref = recomb_params(cfg, model), create_sim_params(cfg, model).recomb_params
+        assert type(rp) is type(ref) and all(np.float32(a) == b and isinstance(b, np.float32) for a, b in zip(ref, rp))
+    del cfg['simulation']['charge_recombination']['recomb_parameters']['beta_90']
+    with pytest.raises(KeyError):
+        recomb_params(cfg, 'emb')
+
+
+def test_charge_emb_angle_gradient_finite_along_the_field():
+    """Charge.M with EMB: the track-field angle has finite gradients for a track along E (arccos' derivative is
+    infinite there), and the value at a generic direction is the arccos angle's."""
+    from calib.stage2 import Charge, recomb_params
+    from tools.recombination import compute_quanta, XI_FN
+    rp = recomb_params(_raw_cfg(), 'emb')
+    ch = Charge(['gain', 'alpha'], rp, 'emb')
+    a, phi, gl = jnp.float32(0.), jnp.zeros(2, jnp.float32), jnp.float32(1.)
+    E = jnp.array([500., 0., 0.], jnp.float32)
+    for u in (jnp.array([1., 0., 0.], jnp.float32), jnp.array([0.6, 0.8, 0.], jnp.float32)):
+        g = jax.grad(lambda E_, u_: ch.M(a, E_, u_, phi, gl), (0, 1))(E, u)
+        assert all(np.all(np.isfinite(np.asarray(x))) for x in g)
+    u = jnp.array([0.6, 0.8, 0.], jnp.float32)
+    ang = np.arccos(0.6)
+    d = ch.dedx0 * jnp.maximum(1 + jnp.sqrt(ch.kappa / gl) * ch.zq, 0.05)
+    Q, _ = compute_quanta(d, jnp.ones_like(d), jnp.full_like(d, ang), jnp.float32(500.), rp, XI_FN['emb'])
+    np.testing.assert_allclose(float(ch.M(a, E, u, phi, gl)), float(jnp.mean(Q) * rp.w_value * 1e-6), rtol=1e-5)

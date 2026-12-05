@@ -42,8 +42,10 @@ from calib.stage1 import smoothing_operator
 NT = 6                                                    # track nuisances: p0 (3), u (2), l (the muon's log entry momentum, GeV)
 ALONG_CM = 20e-4                                          # point sd along the track (conditioning; see prepare)
 # globals whose image information is absorbed by stage 1's free group charges (the electron lifetime only rescales the
-# collected charge along the track): their profiled Sphi, gphi are float32 residue (closure stage-1 set: Sphi_ll / Hpp_ll ~ 3e-6,
-# summed over 995 muons Sphi_ll = -706 < 0, i.e. an indefinite image term); their information comes from the charge rows (jq)
+# collected charge along the track), so their profiled image information is residue: Sphi_ll / Hpp_ll ~ 3e-6 on the
+# closure stage-1 set with the earlier float32 Schur complement, which summed over 995 muons even went negative. Stage 1's
+# sensitivity is now a float64 Gram matrix (PSD by construction), not yet re-measured for this ratio. Their information
+# comes from the charge rows (jq) only.
 NO_IMAGE = ('lifetime_us',)
 L_FREE_SD = 3.0                                           # 'free' l: sd in ln p (keeps l defined where dE/dx saturates)
 
@@ -134,8 +136,11 @@ class Charge:
 
         def M(a, E, u, phi, gl):
             prm = rp._replace(**{n: getattr(rp, n) * jnp.exp(phi[i]) for i, n in self.ip})
-            Em = jnp.linalg.norm(E)
-            ang = jnp.arccos(jnp.clip(jnp.abs(u @ E) / Em, 0.0, 1.0 - 1e-7))
+            # the track-field angle as tools.physics.compute_phi_drift: atan2(|u x E|, |u . E|) with norms differentiable
+            # at 0 (finite gradients for u parallel to E and at E = 0, where the angle is 0)
+            Em, sn = _safe_norm(E), _safe_norm(jnp.cross(u, E))
+            cs = jnp.abs(u @ E); nz = (sn > 0) | (cs > 0)
+            ang = jnp.where(nz, jnp.arctan2(sn, jnp.where(nz, cs, 1.0)), 0.0)
             d = dedx0 * jnp.exp(a) * jnp.maximum(1 + jnp.sqrt(kappa / gl) * self.zq, 0.05)
             Q, _ = compute_quanta(d, jnp.ones_like(d), jnp.full_like(d, ang), Em, prm, xi)
             g = jnp.exp(phi[self.ig]) if self.ig >= 0 else 1.
@@ -155,17 +160,17 @@ class Charge:
         self.la_g = jax.vmap(jax.value_and_grad(la, (0, 1)), (None, 0))   # (la, (d/dl, d/ds)) at the points s
 
 
+def _safe_norm(v):
+    s = jnp.sum(v ** 2, axis=-1)
+    return jnp.where(s > 0, jnp.sqrt(jnp.where(s > 0, s, 1.0)), 0.0)
+
+
 def recomb_params(cfg, model='modified_box'):
-    """The simulator's recombination parameters (tools.config ModifiedBoxParams / EMBParams) of a detector config dict."""
-    from tools.config import ModifiedBoxParams, EMBParams
-    pr = cfg['medium']['properties']
-    rc = {'alpha': 0.93, 'beta': 0.212, 'alpha_emb': 0.904, 'beta_90': 0.204, 'R_anisotropy': 1.25}
-    rc.update(cfg['simulation']['charge_recombination']['recomb_parameters'])
-    f = np.float32
-    base = dict(density=f(pr['density']), w_value=f(pr['ionization_energy']), excitation_ratio=f(pr['excitation_ratio']),
-                field_strength_Vcm=f(cfg['electric_field']['field_strength']))
-    if model == 'modified_box': return ModifiedBoxParams(**base, alpha=f(rc['alpha']), beta=f(rc['beta']))
-    return EMBParams(**base, alpha=f(rc['alpha_emb']), beta_90=f(rc['beta_90']), R=f(rc['R_anisotropy']))
+    """The simulator's recombination parameters (tools.config ModifiedBoxParams / EMBParams) of a detector config dict,
+    as float32 scalars: tools.config.create_sim_params's own (a parameter missing from the config raises KeyError)."""
+    from tools.config import create_sim_params
+    rp = create_sim_params(cfg, model).recomb_params
+    return type(rp)(*(np.float32(v) for v in rp))
 
 
 def make_kernel(charge, G=0):
