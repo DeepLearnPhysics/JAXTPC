@@ -16,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from tools.config import DepositData, VolumeDeposits
+from tools.errors import CapacityOverflow
 
 STEP_COLUMNS = ('t', 'de', 'dx', 'theta', 'phi', 'p', 'track_id')
 
@@ -264,7 +265,8 @@ def build_deposit_data(positions_mm, de, dx, sim_config,
 
         n_actual = int(np.sum(vol_mask))
         if n_actual > total_pad:
-            raise RuntimeError(
+            raise CapacityOverflow(
+                'total_pad_overflow',
                 f"Volume {vol_idx} has {n_actual:,} deposits > total_pad ({total_pad:,}). "
                 f"Increase --total-pad or run profiler.setup_production.")
         n_use = min(n_actual, total_pad)

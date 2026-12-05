@@ -18,7 +18,6 @@ Usage (from project root):
 """
 
 import argparse
-import csv
 import glob
 import os
 import re
@@ -47,11 +46,12 @@ from tools.config import create_track_hits_config
 from tools.geometry import generate_detector
 from tools.loader import StepFile
 from tools.output import to_sparse
+from tools.errors import CapacityOverflow
 
 from production.save import (
     input_file_record, write_input_files, set_codec,
     encode_hits, plane_pedestals, save_event_hits, select_hits, save_event_sensor,
-    save_event_step_deposit, write_config3,
+    save_event_step_deposit, write_config3, write_skipped,
 )
 from production.entries import entry_key
 
@@ -105,40 +105,6 @@ def _resolve_source_files(paths_arg):
         else:
             out.append(p)
     return list(dict.fromkeys(out))
-
-
-def _init_overflow_log(path):
-    """Create CSV with header if it doesn't exist."""
-    if not os.path.exists(path):
-        with open(path, 'w', newline='') as f:
-            csv.writer(f).writerow([
-                'timestamp', 'source_path', 'source_index', 'event_idx',
-                'event_id', 'n_deposits', 'error_type', 'error_message',
-            ])
-
-
-def _log_overflow(path, source_path, source_index, event_idx, event_id,
-                  n_deposits, error_type, message):
-    """Append one row to the overflow CSV."""
-    with open(path, 'a', newline='') as f:
-        csv.writer(f).writerow([
-            int(time.time()), source_path, source_index,
-            event_idx, event_id, n_deposits,
-            error_type, message[:500].replace('\n', ' '),
-        ])
-
-
-def _classify_runtime_error(message):
-    m = message.lower()
-    if 'deposits >' in m or 'total_pad' in m:
-        return 'total_pad_overflow'
-    if 'maxg overflow' in m or 'maxg=' in m:
-        return 'maxg_overflow'
-    if 'track_hits overflow' in m or 'max_keys' in m:
-        return 'max_keys_overflow'
-    if 'bucket overflow' in m or 'max_buckets' in m or 'max_active_buckets' in m:
-        return 'max_buckets_overflow'
-    return 'runtime_error'
 
 
 def _block(signals):
@@ -276,8 +242,6 @@ def main():
     logs_dir = os.path.join(args.outdir, 'logs')
     for d in [os.path.dirname(p) for p in paths.values()] + [logs_dir]:
         os.makedirs(d, exist_ok=True)
-    overflow_csv = os.path.join(logs_dir, f'overflow_events_{name}.csv')
-    _init_overflow_log(overflow_csv)
     summary_path = os.path.join(logs_dir, f'summary_{name}.txt')
 
     def _track_config(maxg, box):
@@ -353,7 +317,6 @@ def main():
     print(f'  Workers:       {args.workers} {"(serial)" if args.workers == 0 else "(threaded)"}')
     print(f'  Device:        {jax.devices()[0]}')
     print(f'  Output base:   {args.outdir}/')
-    print(f'  Overflow log:  {overflow_csv}')
     print(f'\n  Simulator creation: {t_create:.1f}s')
 
     t_warmup = time.time()
@@ -372,9 +335,9 @@ def main():
         warmup_r, _, warmup_dep = simulator.process_event(warmup_dep, key=jax.random.PRNGKey(0))
         _block(warmup_r)
         del warmup_r, warmup_dep
-    except RuntimeError as e:
+    except CapacityOverflow as e:
         print(f'\n  Warmup event hit a limit: {str(e)[:140]}')
-        print('  Continuing — affected events will be logged and skipped.')
+        print('  Continuing — affected events will be skipped and listed in skipped/.')
     gc.collect()
     print(f" {time.time() - t0:.1f}s\n")
 
@@ -452,20 +415,39 @@ def main():
                   f'depo={write_time[2]:.2f}s  '
                   f'total={time.time() - _t_enter:.2f}s', flush=True)
 
+    # The first exception of any save worker. A worker that fails keeps
+    # draining the queue (without saving) so the main thread never blocks on
+    # it; the main thread raises the error after its next enqueue or at the end.
+    save_errors = []
+    abort_saves = threading.Event()
+
     def save_worker(files, save_queue):
         """Worker thread: pull items from queue, encode + save."""
         while True:
             item = save_queue.get()
-            if item is None:
-                break
-            save_one_event(files, item)
-            save_queue.task_done()
+            try:
+                if item is None:
+                    return
+                if not abort_saves.is_set():
+                    save_one_event(files, item)
+            except BaseException as exc:
+                save_errors.append(exc)
+                abort_saves.set()
+            finally:
+                save_queue.task_done()
+
+    def _raise_save_error():
+        if save_errors:
+            raise RuntimeError(f'save worker failed: {save_errors[0]!r}') \
+                from save_errors[0]
 
     total_processed = 0
     total_skipped = 0
     tier_medium_count = 0
     tier_high_count = 0
     by_error = defaultdict(int)
+    # (entry, event_id, job_id, job_event, reason, detail) of each skipped event
+    skipped_rows = []
 
     def _prepare_source(src_pos, source_path):
         """Event count and ids of one input file."""
@@ -492,7 +474,6 @@ def main():
     def _run_events(src, entry_base, files, save_queue):
         """Simulate the events of input *src* and hand them to the savers.
         Event idx becomes entry ``entry_base + idx``."""
-        nonlocal total_processed, total_skipped, tier_medium_count, tier_high_count
         source_path = src['path']
         n_in_file = src['num_events']
 
@@ -500,25 +481,57 @@ def main():
         # N reader threads, each with its OWN extractor (h5py handle), split
         # events round-robin. The heavy part (build_deposit_data grouping) is
         # numpy and releases the GIL, so readers parallelize.
+        # A load that fails is handed to the main thread as the event's item
+        # (CapacityOverflow skips it, anything else fails the run); a reader
+        # that fails outside a load sends (None, exc). Every reader ends with
+        # None, and stops once the main thread sets stop_read.
         n_read = max(1, args.read_workers)
         read_q = queue.Queue(maxsize=n_read + 2)
+        stop_read = threading.Event()
+
+        def _offer(x):
+            while not stop_read.is_set():
+                try:
+                    read_q.put(x, timeout=0.5)
+                    return True
+                except queue.Full:
+                    pass
+            return False
 
         def _reader(rank):
-            with StepFile(source_path) as ex:
-                for r_idx in range(rank, n_in_file, n_read):
-                    try:
-                        t0 = time.time()
-                        d = ex.load(r_idx, cfg, args.group_size, args.gap_threshold)
-                        read_q.put((r_idx, d, time.time() - t0))
-                    except Exception as exc:
-                        read_q.put((r_idx, exc, 0.0))
-            read_q.put(None)
+            try:
+                with StepFile(source_path) as ex:
+                    for r_idx in range(rank, n_in_file, n_read):
+                        try:
+                            t0 = time.time()
+                            d = ex.load(r_idx, cfg, args.group_size, args.gap_threshold)
+                            item = (r_idx, d, time.time() - t0)
+                        except Exception as exc:
+                            item = (r_idx, exc, 0.0)
+                        if not _offer(item):
+                            return
+            except BaseException as exc:
+                _offer((None, exc, 0.0))
+            finally:
+                _offer(None)
 
         reader_threads = [threading.Thread(target=_reader, args=(rk,), daemon=True)
                           for rk in range(n_read)]
         for rt in reader_threads:
             rt.start()
 
+        try:
+            _consume_events(src, entry_base, files, save_queue, read_q, n_read)
+        finally:
+            stop_read.set()
+            for rt in reader_threads:
+                rt.join(timeout=60)
+
+    def _consume_events(src, entry_base, files, save_queue, read_q, n_read):
+        """Main-thread loop of _run_events: simulate each event the readers
+        deliver; skip it on CapacityOverflow, raise anything else."""
+        nonlocal total_processed, total_skipped, tier_medium_count, tier_high_count
+        n_in_file = src['num_events']
         n_readers_done = 0
         while True:
             t_wait = time.time()
@@ -530,6 +543,9 @@ def main():
                     break
                 continue
             idx, deposits_or_exc, t_load_work = item
+            if idx is None:
+                raise RuntimeError(f'reader of {src["path"]} failed: '
+                                   f'{deposits_or_exc!r}') from deposits_or_exc
             event_key = entry_key(entry_base + idx)
             event_id, entry_attrs = _identity(src, idx, entry_base + idx)
             # the event's noise depends only on (--seed, event id), not on the
@@ -587,21 +603,19 @@ def main():
 
                 del response_signals
 
-            except RuntimeError as e:
-                err_type = _classify_runtime_error(str(e))
-                by_error[err_type] += 1
+            except CapacityOverflow as e:
+                by_error[e.reason] += 1
                 total_skipped += 1
-                _log_overflow(overflow_csv, source_path, src['pos'],
-                              idx, event_id, n_deposits, err_type, str(e))
-                print(f'    [SKIP {idx:6d}] {err_type}: {str(e)[:140]}')
+                skipped_rows.append((
+                    entry_base + idx, event_id, entry_attrs.get('job_id', -1),
+                    entry_attrs.get('job_event', -1), e.reason, str(e)[:500]))
+                print(f'    [SKIP {idx:6d}] {e.reason}: {str(e)[:140]}')
+            _raise_save_error()
 
             # Per-event gc.collect() starves the GPU (full heap scan, growing
             # over the run). Amortize it: collect every 50 events.
             if (idx + 1) % 50 == 0:
                 gc.collect()
-
-        for rt in reader_threads:
-            rt.join()
 
     srcs = [_prepare_source(i, p) for i, p in enumerate(source_files)]
     with_ids = {s['dprod_ids'] is not None for s in srcs}
@@ -623,6 +637,8 @@ def main():
         det_yaml = fy.read()
 
     files = []
+    save_queue, workers = None, []
+    finished = False
     try:
         for r in roles:
             fo = h5py.File(paths[r], 'w')
@@ -633,7 +649,6 @@ def main():
                           pixel_units=simulator.pixel_units)
             write_input_files(fo, input_record)
 
-        save_queue, workers = None, []
         if num_workers > 0:
             save_queue = queue.Queue(maxsize=num_workers + 2)
             workers = [threading.Thread(target=save_worker, args=(files, save_queue),
@@ -650,13 +665,28 @@ def main():
             print(f'  Entries:       {entry_base}–{entry_base + src["num_events"] - 1}')
             _run_events(src, entry_base, files, save_queue)
             entry_base += src['num_events']
-        for _ in workers:
-            save_queue.put(None)
-        for t in workers:
-            t.join()
+        finished = True
     finally:
-        for fo in files:
-            fo.close()
+        # On failure, workers drop what is still queued; either way each one
+        # takes a sentinel and exits (a failed worker keeps draining).
+        if not finished:
+            abort_saves.set()
+        for _ in workers:
+            try:
+                save_queue.put(None, timeout=None if finished else 300)
+            except queue.Full:
+                break
+        for t in workers:
+            t.join(timeout=None if finished else 300)
+        try:
+            if finished:
+                _raise_save_error()
+                for lock, fo in zip(locks, files):
+                    with lock:
+                        write_skipped(fo, skipped_rows)
+        finally:
+            for fo in files:
+                fo.close()
     print('  → ' + ', '.join(f'{r}: {os.path.getsize(p) / 2**20:.1f} MB'
                              for r, p in paths.items()))
 
@@ -685,7 +715,6 @@ def main():
         for err_type, n in sorted(by_error.items()):
             f.write(f'skipped_{err_type}={n}\n')
         f.write(f'elapsed_sec={total_elapsed:.1f}\n')
-        f.write(f'overflow_log={overflow_csv}\n')
         f.write(f'batch_timestamp={batch_timestamp}\n')
     print(f'  Summary: {summary_path}')
 

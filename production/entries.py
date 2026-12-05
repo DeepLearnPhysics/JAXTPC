@@ -5,7 +5,7 @@ step_deposit).
 * ``config.attrs['format_version']`` is :data:`FORMAT_VERSION`.
 * One group per event, named ``entry_NNNNNN``: NNNNNN is the entry's position
   in the file (0-based, input order), nothing more.  An event that was skipped
-  (see the overflow log) leaves a gap.
+  (listed in the file's ``skipped`` group) leaves a gap.
 * What the event *is* lives in attributes of the entry group:
 
   ``source_index``      which input file it came from: an index into
