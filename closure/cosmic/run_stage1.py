@@ -5,7 +5,8 @@ Truth (frame F, cm):
     at p GeV; the muon leaves where its SCATTERED path crosses a face;
   * apparent path = true + D(true), D traced through the Poisson truth field (calib.truth);
   * charge: the muon's mean dE/dx along its track (calib.muon) with a Moyal (Landau-like) spread per
-    charge group, recombined by Modified Box at the local |E| (--gen-alpha, --gen-beta);
+    charge group (variance common.KAPPA per cm), recombined by the config's Modified Box at the local |E|
+    (calib.charge.collected; --gen-alpha, --gen-beta change its parameters);
   * image = forward_segments(apparent positions, charges) + correlated noise (calib.stage1.Noise).
 The deposits are resampled EVENLY along the apparent chord (real ionisation is continuous; point
 deposits at even TRUE length land unevenly on the apparent curve, which no fit on its own grid
@@ -27,9 +28,12 @@ import jax.numpy as jnp
 
 import common as C
 C.full_precision()
-from calib.stage1 import Stage1, Noise, to_global_mm, perp, spline_matrix, recomb, recomb_inv, recomb_slope
+from calib.stage1 import Stage1, Noise, spline_matrix
+from calib.charge import recomb_params, collected, collected_slope, deposit_for_charge
+from calib.frame import perp_v
 from calib import muon as MUON
 from calib.truth import Truth
+from muons import true_path
 from tools.simulation import DetectorSimulator
 
 ap = argparse.ArgumentParser()
@@ -45,7 +49,6 @@ ap.add_argument('--node-cm', type=float, default=2.5, help='spline node spacing'
 ap.add_argument('--coarse-cm', default='20,7.5', help='coarse-to-fine: node spacings (cm) fitted first, e.g. 20,7.5; each starts from the previous curve; "": off')
 ap.add_argument('--iters', type=int, default=10)
 ap.add_argument('--iters-final', type=int, default=30, help='LM iterations at the final node spacing (0: --iters)')
-ap.add_argument('--kappa', type=float, default=0.048, help='cm: Landau ruler variance per cm')
 ap.add_argument('--noise', type=float, default=1.0)
 ap.add_argument('--init-mm', type=float, default=1.0, help='start: truth + this rms (mm)')
 ap.add_argument('--start', default='truth', choices=['truth', 'hits'], help="'hits': truth-free start (calib.hitinit polyline from the thresholded "
@@ -67,13 +70,13 @@ ap.add_argument('--gen-velocity', type=float, default=1.0, help='images rendered
 ap.add_argument('--gen-diffusion', type=float, default=1.0, help='images rendered with both diffusion coefficients x this')
 ap.add_argument('--gen-noise', type=float, default=1.0, help='image noise x this (the fit assumes --noise)')
 ap.add_argument('--gen-gain', type=float, default=1.0, help='charge gain x this (all collected charge)')
-ap.add_argument('--gen-alpha', type=float, default=0.93, help="images: Modified Box alpha (recombination at the local |E|)")
-ap.add_argument('--gen-beta', type=float, default=0.212, help="images: Modified Box beta (kV/cm g/cm^2 / MeV)")
+ap.add_argument('--gen-alpha', type=float, default=None, help="images: Modified Box alpha (recombination at the local |E|); default the config's")
+ap.add_argument('--gen-beta', type=float, default=None, help="images: Modified Box beta (kV/cm g/cm^2 / MeV); default the config's")
 ap.add_argument('--sens', default='lifetime_us,velocity_cm_us,diffusion_trans_cm2_us,diffusion_long_cm2_us',
                 help='SimParams fields whose stage-1 sensitivities are exported (Stage1.sensitivity); "": none')
 args = ap.parse_args()
 SENS = [v for v in args.sens.split(',') if v]
-LX, LY, LZ = C.BOX
+LX = C.FRAME.L[0]                                          # the drift length
 NSEG, GRP = args.nseg, args.group
 assert NSEG % GRP == 0
 NG = NSEG // GRP
@@ -84,7 +87,8 @@ def log(*a):
     print(f"[{time.time() - T0:6.0f}s]", *a, flush=True)
 
 
-PT = Truth(args.truth, C.BOX, T=C.T_K)
+PT = Truth(args.truth, C.BOX, E0=C.E0, T=C.T_K)
+FRAME = C.FRAME
 FIT_SCALE = {k: float(v) for k, v in (kv.split('=') for kv in args.fit_scale.split(',') if kv)}
 # Velocity is an exact transformation of the image model: at fixed drift time t the model places a deposit at apparent
 # x = v_fit t, so the image rendered at the generator velocity is the model's image of the curve stretched by
@@ -97,7 +101,7 @@ sim = DetectorSimulator(C.wire_cfg(args.post_window), include_track_hits=False, 
 noise = Noise(sim.config, args.noise, args.taps_tol)
 _P = sim.default_sim_params
 PRM_FIT = _P._replace(**{k: getattr(_P, k) * v for k, v in FIT_SCALE.items()})
-S1 = Stage1(sim, noise, nseg=NSEG, group=GRP, node_cm=args.node_cm, iters=args.iters, kappa=args.kappa,
+S1 = Stage1(sim, noise, kappa=C.KAPPA, nseg=NSEG, group=GRP, node_cm=args.node_cm, iters=args.iters,
             cap_patches=args.cap_patches, dch=args.dch, prm=PRM_FIT, log=log)
 NPL = sim.config.volumes[0].n_planes
 if FIT_SCALE: log(f'[fit-scale] image model at {FIT_SCALE} x nominal; apparent-x stretch of the start/truth curve {S_APP:.6g}, '
@@ -105,66 +109,34 @@ if FIT_SCALE: log(f'[fit-scale] image model at {FIT_SCALE} x nominal; apparent-x
 
 
 def app_mm(ra):                                               # true apparent curve in the fit model's frame (simulator mm)
-    return to_global_mm(ra * np.array([S_APP, 1., 1.]), LZ)
+    return FRAME.to_global_mm(ra * np.array([S_APP, 1., 1.]))
 
 
 PRM_GEN = _P._replace(velocity_cm_us=_P.velocity_cm_us * args.gen_velocity, lifetime_us=_P.lifetime_us * args.gen_lifetime,
                       diffusion_trans_cm2_us=_P.diffusion_trans_cm2_us * args.gen_diffusion,
                       diffusion_long_cm2_us=_P.diffusion_long_cm2_us * args.gen_diffusion)
 gen_forward = jax.jit(lambda pos, de, dx: sim.forward_segments(PRM_GEN, pos, de, dx))
-if (args.gen_lifetime, args.gen_velocity, args.gen_diffusion, args.gen_noise, args.gen_gain, args.gen_alpha, args.gen_beta) != (1., 1., 1., 1., 1., 0.93, 0.212):
+# the simulator's recombination (it renders the images at the nominal field: no SCE in the image model) and the
+# generator's (the config's, with --gen-alpha/--gen-beta), Modified Box: deposit_for_charge inverts it in closed form
+RP_SIM = recomb_params(C.wire_cfg(args.post_window), 'modified_box')
+RP_GEN = RP_SIM._replace(**{k: np.float32(v) for k, v in (('alpha', args.gen_alpha), ('beta', args.gen_beta)) if v is not None})
+if (args.gen_lifetime, args.gen_velocity, args.gen_diffusion, args.gen_noise, args.gen_gain) != (1.,) * 5 or RP_GEN != RP_SIM:
     log(f'[mismatch] images: lifetime x{args.gen_lifetime}, velocity x{args.gen_velocity}, diffusion x{args.gen_diffusion}, '
-        f'noise x{args.gen_noise}, gain x{args.gen_gain}, alpha {args.gen_alpha} beta {args.gen_beta}; fit: {FIT_SCALE or "nominal"}')
+        f'noise x{args.gen_noise}, gain x{args.gen_gain}, alpha {RP_GEN.alpha:g} beta {RP_GEN.beta:g}; fit: {FIT_SCALE or "nominal"}')
 if args.start == 'hits':
     from calib.hitinit import probe_geometry, hit_start, scan_ends
     _cfg = C.wire_cfg(args.post_window); TICK_MM = _cfg['simulation']['drift']['velocity'] / _cfg['readout']['sampling_rate']
-    GEO, _res = probe_geometry(lambda *a: S1.forward(*(jnp.asarray(x) for x in a)), NSEG, TICK_MM)
+    PITCH_MM = C.wire_pitch_mm(_cfg)
+    _lo, _hi = FRAME.box_mm; _in = 0.1 * (_hi - _lo)                    # probe points inside the volume, 10% from its faces
+    GEO, _res = probe_geometry(lambda *a: S1.forward(*(jnp.asarray(x) for x in a)), NSEG, _lo + _in, _hi - _in)
     log(f'[hits] affine wire/tick map probed: max residual {_res:.3f} (wire/tick units); tick {TICK_MM:.4f} mm')
 
 
 # ---- truth -------------------------------------------------------------------------------------
-def clip(p, u, min_len=50.):
-    lo = np.array([0., -LY / 2, 0.]); hi = np.array([LX, LY / 2, LZ])
-    t0, t1 = -np.inf, np.inf
-    for a in range(3):
-        if abs(u[a]) < 1e-12:
-            if not lo[a] <= p[a] <= hi[a]: return None
-            continue
-        ta, tb = sorted(((lo[a] - p[a]) / u[a], (hi[a] - p[a]) / u[a]))
-        t0, t1 = max(t0, ta), min(t1, tb)
-    return (p + t0 * u, t1 - t0) if t1 - t0 > min_len else None
-
-
-def muon_p(i, L_cm=0.):
-    """entry momentum from the spectrum (calib.muon.SPECTRUM), redrawn until the muon's CSDA range exceeds the chord."""
-    rp = np.random.RandomState(700000000 + 1000 * args.seed + i); p = 0.
-    sp = MUON.SPECTRUM
-    while p < sp['pmin'] or float(MUON.csda_range(np.log(p))) <= L_cm: p = sp['median'] * np.exp(sp['sd'] * rp.standard_normal())
-    return p
-
-
-def make_muon(i, attempt=0):
-    rng = np.random.RandomState(1000 * args.seed + i + 100000 * attempt)
-    while True:
-        cz = rng.uniform() ** 0.25
-        sz = np.sqrt(1 - cz * cz); ph = rng.uniform(0, 2 * np.pi)
-        u = np.array([sz * np.cos(ph), -cz, sz * np.sin(ph)])
-        p = np.array([rng.uniform(-LX, 2 * LX), LY / 2, rng.uniform(-LZ / 2, 1.5 * LZ)]) - u * 300.
-        r = clip(p, u)
-        if r is not None: break
-    p0, L = r
-    pmu = muon_p(i, L); lp = np.log(pmu)
-    NF = 8 * NSEG                                              # continuous truth, finely sampled in true length
-    sf = np.linspace(0., L, NF); dsf = L / (NF - 1)
-    e1, e2 = perp(u)
-    th2 = np.asarray(MUON.theta2_along(lp, jnp.asarray(0.5 * (sf[1:] + sf[:-1]), jnp.float32)), float)[:, None]
-    th = np.cumsum(np.sqrt(th2 * dsf) * rng.standard_normal((NF - 1, 2)), 0)
-    m = np.concatenate([np.zeros((1, 2)), np.cumsum(th * dsf, 0)])
-    rf = p0 + sf[:, None] * u + m[:, :1] * e1 + m[:, 1:] * e2
-    ins = np.all((rf >= np.array([0., -LY / 2, 0.]) - 1e-6) & (rf <= np.array([LX, LY / 2, LZ]) + 1e-6), 1)
-    nf = int(np.argmin(ins)) if not ins.all() else NF
-    rf, sf = rf[:nf], sf[:nf]; L = float(sf[-1])
-    if L < 50.: return make_muon(i, attempt + 1)               # exits within 50 cm: redraw
+def make_muon(i):
+    tp = true_path(i, args.seed, C.SPECTRUM, NSEG, FRAME.lo, FRAME.hi)   # closure/cosmic/muons.py
+    rf, sf, rng, p0, u, pmu = tp['rf'], tp['sf'], tp['rng'], tp['p0'], tp['u'], tp['p']
+    lp = np.log(pmu); L = float(sf[-1])
     af = rf + PT.D(rf)
     Emf = PT.emag(rf)
     A, B = af[0], af[-1]; tf = (af - A) @ (B - A) / ((B - A) @ (B - A))
@@ -174,24 +146,22 @@ def make_muon(i, attempt=0):
     rt = np.stack([np.interp(tk, tf, rf[:, k]) for k in range(3)], 1)
     te = np.concatenate([[0.], 0.5 * (tk[1:] + tk[:-1]), [1.]])
     gl = GRP * L / NSEG
-    z = rng.standard_normal(NG)
-    z = (-np.log(z ** 2) - (np.euler_gamma + np.log(2))) / (np.pi / np.sqrt(2))   # Moyal, std 1
-    qg = np.maximum(1 + np.sqrt(args.kappa / gl) * z, 0.05)
-    # collected charge per cell: the local CSDA mean dE/dx at the cell's true path length x fluctuation, recombined by
-    # Modified Box at the local field, x true length. The simulator steps all have one dx (apparent-uniform cells,
-    # stretched by SCE): the deposit is the one that renders that charge.
+    qg = MUON.landau_factor(MUON.moyal_std(rng.standard_normal(NG)), C.KAPPA, gl)
+    # collected charge per cell: the local CSDA mean dE/dx at the cell's true path length x fluctuation, recombined at
+    # the local field (RP_GEN), x true length. The simulator steps all have one dx (apparent-uniform cells, stretched by
+    # SCE) and render at the nominal field (RP_SIM): the deposit is the one that renders that charge.
     d0 = np.asarray(MUON.dedx_along(lp, jnp.asarray(np.interp(0.5 * (te[1:] + te[:-1]), tf, sf), jnp.float32)), float)
     dedx = d0 * np.repeat(qg, GRP); dx_mm = 10 * L / (NSEG - 1)
-    Ec = np.interp(0.5 * (te[1:] + te[:-1]), tf, Emf) / 1000.   # kV/cm per cell
+    Ec = np.interp(0.5 * (te[1:] + te[:-1]), tf, Emf)          # V/cm per cell
     lt = np.diff(np.interp(te, tf, sf))
-    Qc = args.gen_gain * np.maximum(dedx * recomb(dedx, 10., args.gen_alpha, args.gen_beta, E_kVcm=Ec), 0.) * lt
-    de = recomb_inv(Qc, dx_mm)
+    Qc = args.gen_gain * np.maximum(np.asarray(collected(dedx, 1.0, Ec, RP_GEN), np.float64), 0.) * lt
+    de = deposit_for_charge(Qc, dx_mm / 10, C.E0, RP_SIM)
     s_true = np.interp(tk, tf, sf)
     return dict(p0=p0, u=u, L=L, s=s_true, rt=rt, ra=ra, qg=qg, de=de, dx_mm=dx_mm, Qc=Qc, p=pmu, dedx0=float(np.mean(d0)))
 
 
 def observe(mu, i):
-    S = gen_forward(jnp.asarray(to_global_mm(mu['ra'], LZ), jnp.float32), jnp.asarray(mu['de'], jnp.float32),
+    S = gen_forward(jnp.asarray(FRAME.to_global_mm(mu['ra']), jnp.float32), jnp.asarray(mu['de'], jnp.float32),
                     jnp.float32(mu['dx_mm']))
     key = jax.random.PRNGKey(7000 + args.seed)
     obs = [np.asarray(S[pl] + args.gen_noise * noise.sample(jax.random.fold_in(key, 100 * i + pl), pl, S[pl].shape[0]), np.float32)
@@ -215,16 +185,11 @@ def pulls(mu, f):
     Q = ag[np.arange(step, NSEG - step, step)]
     SMd = spline_matrix(tn, np.linspace(0., 1., 4 * NSEG))
 
-    def perp_rows(dv):
-        a = np.where((np.abs(dv[:, 0]) < 0.9)[:, None], np.array([1., 0, 0]), np.array([0, 1., 0]))
-        e1 = np.cross(dv, a); e1 /= np.linalg.norm(e1, axis=1, keepdims=True)
-        return e1, np.cross(dv, e1)
-
     def res_seg(a, b):                                     # residual of each check point vs ITS segment
         ab = b - a
         tt = np.clip(np.einsum('ij,ij->i', Q - a, ab) / np.einsum('ij,ij->i', ab, ab), 0, 1)
         dq = Q - (a + tt[:, None] * ab)
-        w1, w2 = perp_rows(ab / np.linalg.norm(ab, axis=1, keepdims=True))
+        w1, w2 = perp_v(ab /np.linalg.norm(ab, axis=1, keepdims=True))
         return np.stack([np.einsum('ij,ij->i', dq, w1), np.einsum('ij,ij->i', dq, w2)], 1).ravel()
 
     Pn = SMd @ nodes_np(th); a_, ab_ = Pn[:-1], Pn[1:] - Pn[:-1]; abab = np.einsum('ij,ij->i', ab_, ab_)
@@ -247,8 +212,9 @@ def pulls(mu, f):
     zA = (th[0:3] - ag[0]) / np.sqrt(np.diag(Cv)[0:3]); zB = (th[3:6] - ag[-1]) / np.sqrt(np.diag(Cv)[3:6])
     iq0 = 6 + 2 * NN; Cq = Cv[iq0:, iq0:]
     pf = f['pos_fit']
-    true_cum = np.cumsum(mu['de'] * recomb(mu['de'], mu['dx_mm'])); fit_cum = np.cumsum(f['de_fit'] * recomb(f['de_fit'], f['dx_fit']))
-    dQ = recomb_slope(f['de_fit'], f['dx_fit'])
+    coll = lambda de, dx_mm: np.asarray(collected(de, dx_mm / 10, C.E0, RP_SIM), np.float64)   # as the simulator renders it
+    true_cum = np.cumsum(coll(mu['de'], mu['dx_mm'])); fit_cum = np.cumsum(coll(f['de_fit'], f['dx_fit']))
+    dQ = np.asarray(collected_slope(f['de_fit'], f['dx_fit'] / 10, C.E0, RP_SIM), np.float64)
     st = max(1, int(round(100.0 / mu['dx_mm']))); mk = np.arange(st, NSEG - 1, st)
     jf = np.argmin(np.linalg.norm(pf[None] - ag[mk][:, None], axis=2), axis=1)
     rc = fit_cum[jf] - true_cum[mk]
@@ -279,7 +245,7 @@ for i in IDS:
         rng = np.random.RandomState(50000 + i)
         ag = app_mm(mu['ra'])
         if args.start == 'hits':
-            A0, B0, ag0, L0, hi = hit_start(obs, GEO, TICK_MM, NSEG, thr=args.hit_thr, rng=rng)
+            A0, B0, ag0, L0, hi = hit_start(obs, GEO, PITCH_MM, TICK_MM, NSEG, FRAME.box_mm, thr=args.hit_thr, rng=rng)
             if L0 > 700.: raise RuntimeError(f'hit start longer than the box diagonal ({L0:.0f} cm)')
             m0 = 2.1 * L0 / (NSEG - 1) * GRP                        # nominal MIP, MeV per group
             q0 = np.full(NG, m0); jit = None

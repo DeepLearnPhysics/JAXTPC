@@ -22,8 +22,8 @@ def n_coef(deg):
 
 
 class PotModel:
-    def __init__(self, deg, box=(200., 400., 500.), *, T, steps=256, E0=500.):
-        """T: argon temperature (K) of the drift velocity; E0: nominal field (V/cm)."""
+    def __init__(self, deg, box, *, E0, T, steps=256):
+        """box: (LX, LY, LZ) cm (frame F); E0: nominal field (V/cm); T: argon temperature (K) of the drift velocity."""
         LX, LY, LZ = box
         self.deg, self.steps, self.E0, self.T = deg, steps, E0, T
         self.lo = np.array([0., -LY / 2, 0.]); self.L = np.array([LX, LY, LZ]); self.hi = self.lo + self.L

@@ -18,7 +18,7 @@ def _stub(A, cstar, K, G, gn_tol=1.0):
     S = Stage2.__new__(Stage2)
     n = K + G
     S.K, S.G, S.KG, S.gnames, S.gn_tol = K, G, n, [f'g{i}' for i in range(G)], gn_tol
-    S.prior, S.c_prior, S.mu, S.log = np.zeros((n, n)), np.zeros(n), [{'id': i} for i in range(3)], lambda *a: None
+    S.prior, S.mu, S.log = np.zeros((n, n)), [{'id': i} for i in range(3)], lambda *a: None
     S.gn_status, S.track_passes, S.parts = None, 1, {}
     S.glob_step, S.charge = 0., SimpleNamespace(own=())
 

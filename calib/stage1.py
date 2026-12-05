@@ -18,8 +18,9 @@ PRECISION as the separable kernel), with a Gaussian (Landau-width) prior on the 
     tn   (n + 1,) the spline knots in the chord parameter t in [0, 1]: when the true curve is not a spline (scattering
                   below the knot spacing), y estimates the spline fit of it, smoothing_operator(tn, n) @ curve, not the curve
 
-Geometry: one volume with its anode at global x = 0 and the drift volume at x < 0 (drift_direction
-+1), y and z centred (the closure detector). Frame F (cm): x = distance from the anode, y centred, z in [0, LZ].
+Geometry: the fit works in the simulator's global mm; ``summarize`` maps to frame F of the muon's volume
+(calib.frame.Frame, from the detector config) and computes the collected charge with the simulator's recombination at
+the nominal field (calib.charge.collected), the field the field-free image model renders with.
 """
 import os
 import time
@@ -32,40 +33,12 @@ import jax
 import jax.numpy as jnp
 
 from calib import banded_gn as BG
+from calib.charge import collected, collected_slope
+from calib.frame import perp
 from tools.noise import load_noise_params, _get_noise_spectrum_shape, _generate_noise_for_plane
 
 _NCPU = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else 1
 SENS_REFINE = 8                                   # Stage1.sensitivity: PCG steps refining the profiling of theta
-
-
-def to_global_mm(r, LZ):                                       # frame F (cm) -> simulator (mm)
-    return np.stack([-10 * r[:, 0], 10 * r[:, 1], 10 * (r[:, 2] - LZ / 2)], 1)
-
-
-def to_F(p_mm, LZ):                                            # simulator (mm) -> frame F (cm)
-    return np.stack([-p_mm[..., 0] / 10, p_mm[..., 1] / 10, p_mm[..., 2] / 10 + LZ / 2], -1)
-
-
-def perp(u):
-    a = np.array([1., 0, 0]) if abs(u[0]) < 0.9 else np.array([0, 1., 0])
-    e1 = np.cross(u, a); e1 /= np.linalg.norm(e1)
-    return e1, np.cross(u, e1)
-
-
-def recomb(de, dx_mm, alpha=0.93, beta=0.212, rho=1.396, E_kVcm=0.5):
-    """Modified-box survival R(dE/dx) at the nominal field (the simulator's configuration)."""
-    xi = beta * (de / (dx_mm / 10.0)) / (rho * E_kVcm)
-    return np.log(alpha + xi) / xi
-
-
-def recomb_inv(Q, dx_mm, alpha=0.93, beta=0.212, rho=1.396, E_kVcm=0.5):
-    """Deposit (MeV) in a step dx_mm whose collected charge de * recomb(de, dx_mm) is Q."""
-    k = rho * E_kVcm * (dx_mm / 10.0) / beta
-    return k * (np.exp(Q / k) - alpha)
-
-
-def recomb_slope(de, dx_mm, h=1e-4):
-    return ((de + h) * recomb(de + h, dx_mm) - (de - h) * recomb(de - h, dx_mm)) / (2 * h)
 
 
 def smoothing_operator(tn, n, m=4):
@@ -100,7 +73,9 @@ class Noise:
     """Correlated wire noise: the closure spectrum with one series rms per plane (median wire
     length), so the precision kernel (inverse circulant covariance along time) is exact."""
 
-    def __init__(self, cfg, scale=1.0, taps_tol=1e-4):
+    def __init__(self, cfg, scale, taps_tol):
+        """cfg: the simulator config; scale: the noise rms x this; taps_tol: the precision kernel is truncated where its
+        taps fall below taps_tol x the largest."""
         self.NT = NT = cfg.num_time_steps
         nx_, ny_, nz_, ef, es = load_noise_params(cfg.noise_spectrum_path)
         self.spn = np.asarray(_get_noise_spectrum_shape(NT, ef, es, 1e6 / cfg.time_step_us), np.float64)
@@ -162,9 +137,9 @@ class Stage1:
     columns are exactly zero: they move nothing and only G[:P, :P], g[:P] are used.
     """
 
-    def __init__(self, sim, noise, nseg=12960, group=24, node_cm=2.5, iters=10, kappa=0.048,
+    def __init__(self, sim, noise, *, kappa, nseg=12960, group=24, node_cm=2.5, iters=10,
                  cap_patches=135, dch=32, pbucket=None, prm=None, log=print):
-        """prm: simulator parameters the image model uses (default the simulator's own); the sensitivities are
+        """kappa: the Landau ruler variance per cm of the group-charge prior (the generator's). prm: simulator parameters the image model uses (default the simulator's own); the sensitivities are
         relative changes about it. cap_patches: size of the per-plane pixel table of the band loss, in response
         patches (kW x kH pixels each); a fit that overflows it logs a warning."""
         assert nseg % group == 0
@@ -415,9 +390,10 @@ class Stage1:
         return dict(names=list(names), iv=iv, dth=dth, S=S_g, g=g_g, refine=(np.array(Sjj[1:]) / Sjj[0]).tolist(), Hpp=Hpp)
 
 
-def summarize(f, LZ):
+def summarize(f, frame, rp, E0):
     """Stage-2 summary of one stage-1 fit (see module docstring), or a string saying why the fit
-    cannot be used: no minimum (Hessian not positive definite) or unphysical deposits."""
+    cannot be used: no minimum (Hessian not positive definite) or unphysical deposits. frame: calib.frame.Frame of the
+    muon's volume; rp: the simulator's recombination parameters (calib.charge.recomb_params); E0: its nominal field (V/cm)."""
     try:                                     # covariance = H^-1: valid only at a minimum. Symmetrized: stage 1
         LH = np.linalg.cholesky(0.5 * (f['H'] + f['H'].T))   # assembles H in float32 (asymmetry ~1e-8 x cond ~1e7)
     except np.linalg.LinAlgError:
@@ -443,8 +419,8 @@ def summarize(f, LZ):
     y_mm = np.einsum('kap,p->ka', Jy, th[:6 + 2 * NN])
     # cumulative collected charge at each point (deposits up to it), linearised in the group charges
     de, dxf = f['de_fit'], f['dx_fit']
-    Qseg = de * recomb(de, dxf)
-    dQ = recomb_slope(de, dxf)
+    Qseg = np.asarray(collected(de, dxf / 10, E0, rp), np.float64)
+    dQ = np.asarray(collected_slope(de, dxf / 10, E0, rp), np.float64)
     w = np.ones(NSEG); w[0] = w[-1] = 0.5
     iq0 = 6 + 2 * NN
     JQ = np.zeros((nh, P))
@@ -455,10 +431,10 @@ def summarize(f, LZ):
     Jall = np.zeros((4 * nh, P)); Jall[:3 * nh, :6 + 2 * NN] = Jy.reshape(3 * nh, -1); Jall[3 * nh:] = JQ
     W = SL.solve_triangular(LH, np.vstack([Jall.T, np.zeros((len(LH) - P, 4 * nh))]), lower=True)
     Cz = W.T @ W
-    sg = np.tile([-0.1, 0.1, 0.1], nh)                        # frame F (cm): x flips sign, all / 10
+    sg = np.tile(frame.mm_scale, nh)                          # d(frame F, cm) / d(global mm) per axis
     Cy = Cz[:3 * nh, :3 * nh] * np.outer(sg, sg)              # full rank across the track; along it only the end points move
     qbar = Q[-1] / (L_app * (nh - 0.5) / nh)                  # mean collected charge per apparent cm
-    out = dict(y=to_F(y_mm, LZ), Cy=Cy, Q=Q, CQ=Cz[3 * nh:, 3 * nh:], n=nh, L_app=L_app,
+    out = dict(y=frame.to_F(y_mm), Cy=Cy, Q=Q, CQ=Cz[3 * nh:, 3 * nh:], n=nh, L_app=L_app,
                qbar=qbar, gl=L_app * GRP / NSEG, tn=tn)   # collected MeV per apparent cm, charge-group length (cm), knots
     if 'sens' in f:                                           # d(y, Q)/d phi of the global simulator parameters (Stage1.sensitivity)
         sn = f['sens']; dz = Jall @ sn['dth'][:P]             # (4 nh, G)

@@ -1,4 +1,4 @@
-"""calib.stage2 Laplace marginal (marginal='kappa'): the field gradient of sum log det of the
+"""calib.stage2 Laplace marginal (the scattering offsets integrated out): the field gradient of sum log det of the
 MCS-offset curvature (VJP to dJr, then PotModel.jr_vjp) against central finite differences.
 
 Six ideal muons (closure/cosmic/gen_ideal) in a degree-4 potential field of ~3 cm rms, tracks
@@ -25,16 +25,19 @@ def test_logdet_gradient_matches_finite_difference():
     import common as C
     import gen_ideal
     from calib.potential import PotModel
-    from calib.stage2 import Stage2, recomb_params
+    from calib.charge import recomb_params
+    from calib.stage2 import Stage2
 
-    M = PotModel(4, C.BOX, T=C.T_K); rng = np.random.RandomState(0)
+    M = PotModel(4, C.BOX, E0=C.E0, T=C.T_K); rng = np.random.RandomState(0)
     G = M.lo + rng.uniform(size=(2000, 3)) * M.L
     c = rng.standard_normal(M.K); c *= 3.0 / np.sqrt((M.D(c, G) ** 2).sum(1).mean())
+    rp = recomb_params(C.wire_cfg(), 'modified_box')
     MU = []
     for i in range(6):
-        sm = gen_ideal.make(i, 7, lambda r: M.D(c, r), lambda r: np.full(len(r), C.E0), hit_cm=8.0)
+        sm = gen_ideal.make(i, 7, lambda r: M.D(c, r), lambda r: np.full(len(r), C.E0), spec=C.SPECTRUM, kappa=C.KAPPA, rp=rp,
+                            hit_cm=8.0)
         sm['crt'] = sm['rt_end'] + 4 * rng.standard_normal((2, 3)); MU.append(sm)
-    S = Stage2(M, MU, recomb_params(C.wire_cfg()), floor_um=20, no_recomb=True, marginal='kappa', log=lambda *a: None)
+    S = Stage2(M, MU, rp, spectrum=C.SPECTRUM, kappa=C.KAPPA, floor_um=20, no_recomb=True, log=lambda *a: None)
     _, _, _, TR = S.accumulate(c, S.init_tracks(), 3)
     S.accumulate(c, TR, 0); gld = S.gld.copy()
     for _ in range(3):

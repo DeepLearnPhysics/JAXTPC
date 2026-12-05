@@ -190,8 +190,8 @@ def _raw_cfg():
 
 
 def test_recomb_params_from_create_sim_params():
-    """calib.stage2.recomb_params = tools.config.create_sim_params's, as float32; a missing parameter raises."""
-    from calib.stage2 import recomb_params
+    """calib.charge.recomb_params = tools.config.create_sim_params's, as float32; a missing parameter raises."""
+    from calib.charge import recomb_params
     from tools.config import create_sim_params
     cfg = _raw_cfg()
     for model in ('modified_box', 'emb'):
@@ -205,10 +205,13 @@ def test_recomb_params_from_create_sim_params():
 def test_charge_emb_angle_gradient_finite_along_the_field():
     """Charge.M with EMB: the track-field angle has finite gradients for a track along E (arccos' derivative is
     infinite there), and the value at a generic direction is the arccos angle's."""
-    from calib.stage2 import Charge, recomb_params
+    from calib import muon as MUON
+    from calib.charge import recomb_params
+    from calib.stage2 import Charge
     from tools.recombination import compute_quanta, XI_FN
     rp = recomb_params(_raw_cfg(), 'emb')
-    ch = Charge(['gain', 'alpha'], rp, 'emb')
+    ch = Charge(['gain', 'alpha'], rp, kappa=0.048)
+    assert ch.model == 'emb'
     a, phi, gl = jnp.float32(0.), jnp.zeros(2, jnp.float32), jnp.float32(1.)
     E = jnp.array([500., 0., 0.], jnp.float32)
     for u in (jnp.array([1., 0., 0.], jnp.float32), jnp.array([0.6, 0.8, 0.], jnp.float32)):
@@ -216,6 +219,81 @@ def test_charge_emb_angle_gradient_finite_along_the_field():
         assert all(np.all(np.isfinite(np.asarray(x))) for x in g)
     u = jnp.array([0.6, 0.8, 0.], jnp.float32)
     ang = np.arccos(0.6)
-    d = ch.dedx0 * jnp.maximum(1 + jnp.sqrt(ch.kappa / gl) * ch.zq, 0.05)
+    d = ch.dedx0 * MUON.landau_factor(ch.zq, ch.kappa, gl, xp=jnp)
     Q, _ = compute_quanta(d, jnp.ones_like(d), jnp.full_like(d, ang), jnp.float32(500.), rp, XI_FN['emb'])
     np.testing.assert_allclose(float(ch.M(a, E, u, phi, gl)), float(jnp.mean(Q) * rp.w_value * 1e-6), rtol=1e-5)
+
+
+def test_collected_is_modified_box_and_deposit_for_charge_inverts_it():
+    """calib.charge.collected (the simulator's compute_quanta) = de x the Modified Box survival ln(alpha + xi) / xi,
+    xi = beta dE/dx / (density E), with the config's parameters; deposit_for_charge(collected(de)) = de; collected_slope =
+    its derivative; EMB without the angle raises."""
+    from calib.charge import recomb_params, collected, collected_slope, deposit_for_charge
+    cfg = _raw_cfg(); rp = recomb_params(cfg, 'modified_box')
+    de = np.array([0.02, 0.05, 0.2, 1.0]); dx = np.array([0.03, 0.03, 0.1, 0.3]); E = np.array([300., 500., 500., 900.])
+    xi = float(rp.beta) * (de / dx) / (float(rp.density) * E / 1000.)
+    ref = de * np.log(float(rp.alpha) + xi) / xi
+    Q = np.asarray(collected(de, dx, E, rp), np.float64)
+    np.testing.assert_allclose(Q, ref, rtol=2e-5)
+    np.testing.assert_allclose(deposit_for_charge(Q, dx, E, rp), de, rtol=1e-4)
+    h = 1e-3 * de
+    fd = (np.asarray(collected(de + h, dx, E, rp), np.float64) - np.asarray(collected(de - h, dx, E, rp), np.float64)) / (2 * h)
+    np.testing.assert_allclose(np.asarray(collected_slope(de, dx, E, rp)), fd, rtol=2e-3)
+    with pytest.raises(ValueError):
+        collected(de, dx, E, recomb_params(cfg, 'emb'))
+    with pytest.raises(ValueError):
+        deposit_for_charge(Q, dx, E, recomb_params(cfg, 'emb'))
+
+
+@pytest.mark.parametrize('dd', [1, -1])
+def test_frame_from_geometry(dd):
+    """calib.frame.Frame from a volume's geometry: x = distance from the anode (x_local = dd (x_anode - x)), y centred,
+    z from the low edge; to_F inverts to_global_mm; mm_scale is d(F)/d(global mm); the box maps onto [lo, hi]."""
+    from calib.frame import Frame
+    geo = {'ranges': [[10., 210.], [-150., 250.], [-300., 200.]], 'drift_direction': dd}
+    fr = Frame(geo)
+    rng = np.random.RandomState(0); r = fr.lo + rng.uniform(size=(50, 3)) * fr.L
+    g = fr.to_global_mm(r)
+    np.testing.assert_allclose(fr.to_F(g), r, atol=1e-9)
+    x_anode = 210. if dd == 1 else 10.
+    np.testing.assert_allclose(r[:, 0], dd * (x_anode - g[:, 0] / 10), atol=1e-9)
+    np.testing.assert_allclose(fr.to_F(g + np.eye(3)[None, 0]) - r, np.broadcast_to([fr.mm_scale[0], 0, 0], r.shape), atol=1e-9)
+    lo_g, hi_g = fr.box_mm
+    corners = fr.to_F(np.array([lo_g, hi_g]))
+    np.testing.assert_allclose(np.sort(corners, 0), np.array([fr.lo, fr.hi]), atol=1e-9)
+    np.testing.assert_allclose(fr.to_local(r)[:, 2], r[:, 2] - 250., atol=1e-9)
+
+
+def test_momentum_grid_follows_the_spectrum():
+    """calib.muon.l_grid: from ln pmin to ln median + L_TAIL_SD sd at L_STEP; l_prior is normalised on it and zero below
+    the range needed to cross L_cm."""
+    from calib import muon as MUON
+    for spec in (dict(median=3.0, sd=0.8, pmin=1.0), dict(median=10.0, sd=0.5, pmin=2.0)):
+        lg = MUON.l_grid(spec)
+        assert lg[0] == pytest.approx(np.log(spec['pmin'])) and np.all(np.diff(lg) == pytest.approx(MUON.L_STEP))
+        assert lg[-1] == pytest.approx(np.log(spec['median']) + MUON.L_TAIL_SD * spec['sd'], abs=MUON.L_STEP)
+        lp = MUON.l_prior(300., spec)
+        assert lp.shape == lg.shape and np.exp(lp).sum() == pytest.approx(1.0)
+        assert np.all(np.isinf(lp[MUON.csda_range(lg, np) <= 300.]))
+
+
+def test_stage2_and_stage1_need_their_physics_inputs(tmp_path):
+    """no hidden defaults: Stage2 without the spectrum or kappa, Stage1 without kappa, Noise without taps_tol raise;
+    Truth refuses a field made at another nominal field."""
+    from calib.stage2 import Stage2
+    from calib.stage1 import Stage1, Noise
+    from calib.truth import Truth, make_field
+    with pytest.raises(TypeError):
+        Stage2(None, [], None, kappa=0.048)
+    with pytest.raises(TypeError):
+        Stage2(None, [], None, spectrum=dict(median=3.0, sd=0.8, pmin=1.0))
+    with pytest.raises(TypeError):
+        Stage1(None, None)
+    with pytest.raises(TypeError):
+        Noise(None, 1.0)
+    p = make_field(str(tmp_path / 't.npz'), box=(100., 100., 100.), E0=500., h=25.)
+    Truth(p, (100., 100., 100.), E0=500., T=89.)
+    with pytest.raises(ValueError):
+        Truth(p, (100., 100., 100.), E0=400., T=89.)
+    with pytest.raises(ValueError):
+        Truth(p, (100., 200., 100.), E0=500., T=89.)

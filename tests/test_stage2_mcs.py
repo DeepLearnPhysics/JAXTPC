@@ -46,16 +46,19 @@ def ev_problem():
     import common as C
     import gen_ideal
     from calib.potential import PotModel
-    from calib.stage2 import Stage2, recomb_params
+    from calib.charge import recomb_params
+    from calib.stage2 import Stage2
 
-    M = PotModel(4, C.BOX, T=C.T_K); rng = np.random.RandomState(0)
+    M = PotModel(4, C.BOX, E0=C.E0, T=C.T_K); rng = np.random.RandomState(0)
     G = M.lo + rng.uniform(size=(2000, 3)) * M.L
     c = rng.standard_normal(M.K); c *= 1.0 / np.sqrt((M.D(c, G) ** 2).sum(1).mean())
+    rp = recomb_params(C.wire_cfg(), 'modified_box')
     MU = []
     for i in range(4):
-        sm = gen_ideal.make(i, 7, lambda r: M.D(c, r), lambda r: np.full(len(r), C.E0), hit_cm=8.0, smooth=True)
+        sm = gen_ideal.make(i, 7, lambda r: M.D(c, r), lambda r: np.full(len(r), C.E0), spec=C.SPECTRUM, kappa=C.KAPPA, rp=rp,
+                            hit_cm=8.0, smooth=True)
         sm['crt'] = sm['rt_end'] + 4 * rng.standard_normal((2, 3)); MU.append(sm)
-    S = Stage2(M, MU, recomb_params(C.wire_cfg()), no_recomb=True, marginal='kappa', log=lambda *a: None)
+    S = Stage2(M, MU, rp, spectrum=C.SPECTRUM, kappa=C.KAPPA, no_recomb=True, log=lambda *a: None)
     _, _, _, TR = S.accumulate(c, S.init_tracks(), 3)
     TR = [t[:4] + (np.zeros_like(t[4]),) for t in TR]          # zero offsets: both paths trace the same points
     S.set_l_prior([m['amu'] for m in S.mu], 0.)                # l free (sd L_FREE_SD), as the evidence takes it
@@ -69,9 +72,8 @@ def ev_problem():
 def test_laplace_momentum_matches_dense_posterior(ev_problem):
     """The Laplace posterior of each muon's log momentum (Stage2.ev_newton: mode and curvature) against the posterior
     exp(-g/2) of the same evidence and prior on a dense grid: mean, sd and coverage of the true momentum."""
-    from calib import muon as MUON
     S = ev_problem[0]
-    n = len(S.mu); pmu, psd = np.log(MUON.SPECTRUM['median']), MUON.SPECTRUM['sd']
+    n = len(S.mu); pmu, psd = np.log(S.spectrum['median']), S.spectrum['sd']
     lo, hi = np.full(n, np.log(0.5)), np.full(n, np.log(50.))
     lm, g2, _, _ = S.ev_newton(np.full(n, pmu), lo, hi, pmu, psd)
     assert np.all(g2 > 0)

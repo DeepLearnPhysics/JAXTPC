@@ -19,7 +19,7 @@ them) and CRT end points:
 Every derivative of M (in l, s, E, the globals) is by autodiff. Gauss-Newton on c with every muon's nuisances (track p0,
 u, l; s; kappa) profiled: per muon the whitened system [residual | nuisances | field] is reduced by QR of the nuisance
 block, giving F = Wp' Wp, g = Wp' rp, chi2 = rp' rp, summed over muons on the device. The scattering offsets are
-integrated out rather than maximised (``marginal='kappa'``: + log det of their curvature block, whose field gradient
+integrated out rather than maximised (the Laplace marginal: + log det of their curvature block, whose field gradient
 is added to g): profiling them biases the field. The tracks are moved by Levenberg-Marquardt passes on the exact
 traced field before each field step.
 
@@ -37,15 +37,18 @@ from jax.scipy.linalg import solve_triangular
 
 from calib import muon as MUON
 from calib import mcs as MCS
+from calib.charge import collected, model_of
+from calib.frame import perp, perp_v, perp_j
 from calib.stage1 import smoothing_operator
+from tools.physics import safe_norm, track_field_angle
 
 NT = 6                                                    # track nuisances: p0 (3), u (2), l (the muon's log entry momentum, GeV)
 ALONG_CM = 20e-4                                          # point sd along the track (conditioning; see prepare)
 # globals whose image information is absorbed by stage 1's free group charges (the electron lifetime only rescales the
-# collected charge along the track), so their profiled image information is residue: Sphi_ll / Hpp_ll ~ 3e-6 on the
-# closure stage-1 set with the earlier float32 Schur complement, which summed over 995 muons even went negative. Stage 1's
-# sensitivity is now a float64 Gram matrix (PSD by construction), not yet re-measured for this ratio. Their information
-# comes from the charge rows (jq) only.
+# collected charge along the track), so their profiled image information is residue. Measured with stage 1's float64 Gram
+# sensitivity (PSD) on the 50-muon closure stage-1 set: Sphi_ll / Hpp_ll summed 3.3e-6 (per muon median 5.1e-6, p10 1e-6,
+# p90 1e-4; velocity 0.19, the diffusions 0.73, 0.81), and per muon it does not grow with |u_x| (Spearman -0.19), as a
+# within-group attenuation signal would. Their information comes from the charge rows (jq) only.
 NO_IMAGE = ('lifetime_us',)
 L_FREE_SD = 3.0                                           # 'free' l: sd in ln p (keeps l defined where dE/dx saturates)
 
@@ -79,24 +82,6 @@ def inv_scaled(A):
     return (V / np.maximum(w, EIG_FLOOR)) @ V.T * np.outer(d, d)
 
 
-def perp(u):
-    a = np.array([1., 0, 0]) if abs(u[0]) < 0.9 else np.array([0, 1., 0])
-    e1 = np.cross(u, a); e1 /= np.linalg.norm(e1)
-    return e1, np.cross(u, e1)
-
-
-def perp_v(u):
-    a = np.where((np.abs(u[:, 0]) < 0.9)[:, None], [1., 0, 0], [0, 1., 0])
-    e1 = np.cross(u, a); e1 /= np.linalg.norm(e1, axis=1, keepdims=True)
-    return e1, np.cross(u, e1)
-
-
-def _perp_j(u):
-    a = jnp.where(jnp.abs(u[0]) < 0.9, jnp.array([1., 0, 0], u.dtype), jnp.array([0, 1., 0], u.dtype))
-    e1 = jnp.cross(u, a); e1 = e1 / jnp.linalg.norm(e1)
-    return e1, jnp.cross(u, e1)
-
-
 def bucket(n, step=64):
     return int(step * np.ceil(n / step))
 
@@ -116,61 +101,43 @@ def track_points(st, tr):
 
 class Charge:
     """Mean collected charge per true cm, M(a, E, u; phi, gl) = gain x <d R(d, |E|, angle(u, E))>, MeV/cm, with the
-    simulator's recombination (tools.recombination.compute_quanta, XI_FN[model]) and parameters ``recomb_params``
-    (ModifiedBoxParams / EMBParams). Globals (logarithmic, x exp(phi)): 'gain' and any field of recomb_params (alpha, beta;
-    alpha, beta_90, R for EMB). d = dedx0 exp(a) max(1 + sqrt(kappa / gl) z, 0.05), z over nq quantiles of the
-    standardised Moyal (the per-group dE/dx fluctuations of the closure generator; gl the charge-group length, cm).
-    ``stats``: the group charge's mean and relative variance (recombination compresses the dE/dx fluctuations: the variance of
-    d R(d), not of d, is the charge rows' Landau term)."""
+    simulator's recombination (calib.charge.collected: tools.recombination.compute_quanta) and parameters ``recomb_params``
+    (ModifiedBoxParams / EMBParams: the model is their type). Globals (logarithmic, x exp(phi)): 'gain' and any field of
+    recomb_params (alpha, beta; alpha, beta_90, R for EMB). d = dedx0 exp(a) x calib.muon.landau_factor(z, kappa, gl), z over
+    nq quantiles of the standardised Moyal (the per-group dE/dx fluctuations of the closure generator, variance ``kappa`` per
+    cm; gl the charge-group length, cm). The track-field angle is tools.physics.track_field_angle. ``stats``: the group
+    charge's mean and relative variance at the nominal globals (recombination compresses the dE/dx fluctuations: the
+    variance of d R(d), not of d, is the charge rows' Landau term)."""
 
-    def __init__(self, gnames, recomb_params, model='modified_box', dedx0=2.1, kappa=0.048, nq=256):
+    def __init__(self, gnames, recomb_params, *, kappa, dedx0=2.1, nq=256):
         from scipy.special import ndtri
-        from tools.recombination import compute_quanta, XI_FN
-        self.rp, self.model, self.dedx0, self.kappa = recomb_params, model, dedx0, kappa
+        self.rp, self.model, self.dedx0, self.kappa = recomb_params, model_of(recomb_params), dedx0, kappa
         self.own = ['gain'] + list(recomb_params._fields)
         self.ig = gnames.index('gain') if 'gain' in gnames else -1
         self.ip = [(gnames.index(n), n) for n in recomb_params._fields if n in gnames]
-        nz = ndtri((np.arange(nq) + 0.5) / nq)
-        self.zq = jnp.asarray((-np.log(nz ** 2) - (np.euler_gamma + np.log(2))) / (np.pi / np.sqrt(2)), jnp.float32)
-        xi = XI_FN[model]; rp = recomb_params
+        self.zq = jnp.asarray(MUON.moyal_std(ndtri((np.arange(nq) + 0.5) / nq)), jnp.float32)
+        rp = recomb_params
+
+        def mean_q(a, E, u, prm, gl):                     # <d R(d)> over the Landau quantiles, and the d R(d) values
+            d = dedx0 * jnp.exp(a) * MUON.landau_factor(self.zq, kappa, gl, xp=jnp)
+            q = collected(d, 1.0, safe_norm(E), prm, phi=track_field_angle(u, E))
+            return jnp.mean(q), q
 
         def M(a, E, u, phi, gl):
             prm = rp._replace(**{n: getattr(rp, n) * jnp.exp(phi[i]) for i, n in self.ip})
-            # the track-field angle as tools.physics.compute_phi_drift: atan2(|u x E|, |u . E|) with norms differentiable
-            # at 0 (finite gradients for u parallel to E and at E = 0, where the angle is 0)
-            Em, sn = _safe_norm(E), _safe_norm(jnp.cross(u, E))
-            cs = jnp.abs(u @ E); nz = (sn > 0) | (cs > 0)
-            ang = jnp.where(nz, jnp.arctan2(sn, jnp.where(nz, cs, 1.0)), 0.0)
-            d = dedx0 * jnp.exp(a) * jnp.maximum(1 + jnp.sqrt(kappa / gl) * self.zq, 0.05)
-            Q, _ = compute_quanta(d, jnp.ones_like(d), jnp.full_like(d, ang), Em, prm, xi)
             g = jnp.exp(phi[self.ig]) if self.ig >= 0 else 1.
-            return g * jnp.mean(Q) * prm.w_value * 1e-6
+            return g * mean_q(a, E, u, prm, gl)[0]
         self.M = M
 
-        def stats(a, E, gl):                              # mean and relative variance of the group charge per cm (nominal globals)
-            Em = jnp.linalg.norm(E)
-            d = dedx0 * jnp.exp(a) * jnp.maximum(1 + jnp.sqrt(kappa / gl) * self.zq, 0.05)
-            Q, _ = compute_quanta(d, jnp.ones_like(d), jnp.zeros_like(d), Em, rp, xi)
-            return jnp.mean(Q) * rp.w_value * 1e-6, jnp.var(Q) / jnp.mean(Q) ** 2
+        def stats(a, E, u, gl):                           # mean and relative variance of the group charge per cm (nominal globals)
+            m, q = mean_q(a, E, u, rp, gl)
+            return m, jnp.var(q) / m ** 2
         self.stats = jax.jit(stats)
         # value and derivatives in (a, E, phi) at many points: a (n,), E (n, 3), gl scalar
         self.vg = jax.vmap(jax.value_and_grad(M, (0, 1, 3)), (0, 0, None, None, None))
         la = lambda l, s: jnp.log(MUON.dedx_along(l, s) / dedx0)   # log dE/dx scale at path length s from the entry
         self.la = la
         self.la_g = jax.vmap(jax.value_and_grad(la, (0, 1)), (None, 0))   # (la, (d/dl, d/ds)) at the points s
-
-
-def _safe_norm(v):
-    s = jnp.sum(v ** 2, axis=-1)
-    return jnp.where(s > 0, jnp.sqrt(jnp.where(s > 0, s, 1.0)), 0.0)
-
-
-def recomb_params(cfg, model='modified_box'):
-    """The simulator's recombination parameters (tools.config ModifiedBoxParams / EMBParams) of a detector config dict,
-    as float32 scalars: tools.config.create_sim_params's own (a parameter missing from the config raises KeyError)."""
-    from tools.config import create_sim_params
-    rp = create_sim_params(cfg, model).recomb_params
-    return type(rp)(*(np.float32(v) for v in rp))
 
 
 def make_kernel(charge, G=0):
@@ -190,7 +157,7 @@ def make_kernel(charge, G=0):
             qb = track_points(st, tr)
             Dq = Dr + jnp.einsum('nab,nb->na', Jr, qb - qr)
             JD = jnp.eye(3, dtype=u.dtype)[None] + Jr
-            e1, e2 = _perp_j(u)
+            e1, e2 = perp_j(u)
             last = jax.nn.one_hot(n - 1, nb, dtype=u.dtype)
             se = s @ last + st['step'] / 2
             z = jnp.zeros((nb, 1), u.dtype)
@@ -369,11 +336,14 @@ class Stage2:
 
     Prior on c: an isotropic Gaussian on the field, centred at 0, ``prior_mm`` rms per unit-RMS field mode,
     measured with dD/dc at c = 0 on a fixed grid. ``floor_um``: isotropic point-error floor added to Cy (and ALONG_CM along the track, see prepare).
-    Charge (see the module docstring): ``recomb_params``/``recomb_model`` the simulator's recombination; ``charge_w`` scales the
-    charge rows' weight (0: charge unused); each muon's log entry momentum l starts from ``spectrum`` (calib.muon.SPECTRUM) restricted to momenta that
-    cross the box (calib.muon.l_prior): l's prior row is that distribution's mean and sd, its scattering covariance the
-    mixture over it (exact second moment; see set_lm for the update from the muon's own scattering evidence);
-    ``no_recomb``: M at the nominal field (no |E| dependence).
+    Charge (see the module docstring): ``recomb_params`` the simulator's recombination (calib.charge.recomb_params; the model
+    is their type); ``kappa`` the Landau ruler variance per cm (the generator's); ``charge_w`` scales the charge rows' weight
+    (0: charge unused). ``spectrum``: the momentum spectrum at the box entry (calib.muon: dict(median, sd, pmin)); each
+    muon's log entry momentum l starts from it restricted to momenta that cross the box (calib.muon.l_prior), on its grid
+    self.lgrid = calib.muon.l_grid(spectrum): l's prior row is that distribution's mean and sd, its scattering covariance the
+    mixture over it (exact second moment); momentum_update replaces it with the muon's posterior from its own scattering.
+    ``no_recomb``: M at the nominal field (no |E| dependence). The scattering offsets are always integrated out (the Laplace
+    marginal, module docstring).
 
     ``globals_``: global parameters fitted jointly with c, appended to it (relative changes phi): stage-1 simulator
     parameters (SimParams field names, relative: x (1 + phi); each muon's summaries carry their sensitivities Jy, JQ and the
@@ -381,30 +351,28 @@ class Stage2:
     recombination parameters; logarithmic: x exp(phi)). Objective + sum_i (2 gphi.phi + phi'Sphi phi). Prior: N(0, glob_sd^2).
     """
 
-    def __init__(self, model, muons, recomb_params, recomb_model='modified_box', spectrum=MUON.SPECTRUM, kappa=0.048, crt_cm=4.0,
+    def __init__(self, model, muons, recomb_params, *, spectrum, kappa, crt_cm=4.0,
                  floor_um=1.0, prior_mm=50.0, no_recomb=False, charge_w=1.0,
-                 marginal='kappa', track_passes=3, track_tol=0.1, gn_tol=1.0, globals_=(), glob_sd=1.0, glob_step=0.1, log=print):
+                 track_passes=3, track_tol=0.1, gn_tol=1.0, globals_=(), glob_sd=1.0, glob_step=0.1, log=print):
         self.model, self.K, self.log = model, model.K, log
         self.gnames = list(globals_); self.G = G = len(self.gnames); self.KG = model.K + G
         self.gn_status = None                                 # set by gn (gn_check): converged flag + reason
         self.glob_step = glob_step                            # trust region on the charge globals per step (newton_step)
-        self.charge = Charge(self.gnames, recomb_params, recomb_model, kappa=kappa)
+        self.charge = Charge(self.gnames, recomb_params, kappa=kappa)
         self.lo, self.hi = model.lo, model.hi
         self.crt, self.kappa, self.no_recomb, self.charge_w = crt_cm, kappa, no_recomb, charge_w
-        assert marginal in ('', 'kappa'), marginal
-        self.marginal = marginal                              # '' (profile) | 'kappa': objective chi2 + sum log det of the MCS-offset curvature
         self.track_passes, self.track_tol, self.gn_tol = track_passes, track_tol, gn_tol
-        self.spectrum = spectrum
+        self.spectrum, self.lgrid = spectrum, MUON.l_grid(spectrum)
         E0v = np.array([model.E0, 0., 0.], np.float32)
         self._E0v = jnp.asarray(E0v)
         t0 = time.time()
         self.mu = per_muon(lambda m: self.prepare(m, floor_um), muons)
+        self._lmean = {m['id']: m['amu'] for m in self.mu}   # each muon's current l mean, by id (gn or a cut may drop muons)
         log(f'[stage2] {len(self.mu)} muons prepared: {time.time() - t0:.1f} s')
         LX, LY, LZ = model.L
         self.grid = np.stack(np.meshgrid(np.linspace(0.025, 0.975, 12) * LX, np.linspace(-0.475, 0.475, 16) * LY,
                                          np.linspace(0.025, 0.975, 20) * LZ, indexing='ij'), -1).reshape(-1, 3)
         Jg = model.DJ(np.zeros(self.K), self.grid)[1]
-        self.c_prior = np.zeros(self.KG)                      # prior centre (run_stage2 --glob-prior moves a global's)
         self.prior = np.zeros((self.KG, self.KG))
         self.prior[:self.K, :self.K] = sum(Jg[:, d, :].T.astype(np.float64) @ Jg[:, d, :] for d in range(3)) / len(self.grid) / (prior_mm / 10) ** 2
         self.prior[self.K:, self.K:] = np.eye(G) / glob_sd ** 2
@@ -430,9 +398,10 @@ class Stage2:
 
     def charge_cov(self, m):
         """whitening Lq of the muon's charge increments: stage-1 charge covariance + Landau (variance of the group charge per cm
-        at the muon's mean dE/dx at its l prior centre, nominal field: Var(c) gl ds per point)."""
+        at the muon's mean dE/dx at its l prior centre, nominal field, the start track's direction: Var(c) gl ds per point)."""
         la = float(self.charge.la(np.float32(m['amu']), np.float32(m['L_app'] / 2)))
-        M0, rv = (float(v) for v in self.charge.stats(np.float32(la), self._E0v, np.float32(m['gl'])))
+        u = jnp.asarray(self.init_track(m)[1], jnp.float32)
+        M0, rv = (float(v) for v in self.charge.stats(np.float32(la), self._E0v, u, np.float32(m['gl'])))
         n = m['n']; Dif = np.eye(n) - np.eye(n, k=-1); ds0 = np.diff((np.arange(n) + 0.5) * m['step'], prepend=0.)
         Cq = Dif @ m['CQ'] @ Dif.T + np.diag(rv * m['qbar'] ** 2 * m['gl'] * ds0)
         m['Lq'] = SL.lapack.dtrtri(np.linalg.cholesky(Cq), lower=1)[0] * self.charge_w
@@ -454,12 +423,12 @@ class Stage2:
         se = np.concatenate([s0, [0., s0[-1] + step / 2]])
         if 'tn' in m:                                         # stage-1 spline points: the smoothing of the scattered path
             m['As'], m['tf'] = smoothing_operator(m['tn'], n); m['sf'] = m['tf'] * m['L_app']
-        lw = np.exp(MUON.l_prior(m['L_app'], self.spectrum)); l0 = float(lw @ MUON.L_FINE)   # the spectrum, given that it crosses the box
-        asd = float(np.sqrt(lw @ (MUON.L_FINE - l0) ** 2)); lm = float(MUON.scattering_l(MUON.L_FINE, lw))
+        lw = np.exp(MUON.l_prior(m['L_app'], self.spectrum)); l0 = float(lw @ self.lgrid)   # the spectrum, given that it crosses the box
+        asd = float(np.sqrt(lw @ (self.lgrid - l0) ** 2)); lm = float(MUON.scattering_l(self.lgrid, lw))
         m.update(dQ=dQ, step=step, amu=l0, asd=asd, se=se, lm=lm, l0=l0)
         self.charge_cov(m)
         m['G0'], m['mid'] = MCS.basis(m)                      # scattering factor basis (Gm: on the device, build)
-        m.update(s0=m['Q'] / m['qbar'], sc=self.scatter_spec(MUON.L_FINE, lw))
+        m.update(s0=m['Q'] / m['qbar'], sc=self.scatter_spec(self.lgrid, lw))
         if 'E' not in m: m['E'] = np.stack(perp(self.init_track(m)[1]))   # fixed transverse frame of the MCS offsets
         if self.G:                                            # global columns in self.gnames order (charge globals: stage 2's own)
             Jgy = np.zeros((n, 3, self.G)); jq = np.zeros((n, self.G)); Sg = np.zeros((self.G, self.G)); gg = np.zeros(self.G)
@@ -586,7 +555,7 @@ class Stage2:
     # ---- per-muon scattering momentum -------------------------------------------------------------------
     def set_lm(self, lm, TR=None, W=None):
         """each muon's scattering covariance (CSDA along the track): at log entry momentum lm (scalar or per muon), or
-        (W: (N, len(calib.muon.L_FINE)) weights, e.g. the posterior) the mixture over L_FINE, its label lm then
+        (W: (N, len(self.lgrid)) weights, e.g. the posterior) the mixture over self.lgrid, its label lm then
         calib.muon.scattering_l. With TR, returns the tracks with kappa rescaled by the change of the offsets' amplitude
         (~ 1 / p, a warm start)."""
         old = np.array([m['lm'] for m in self.mu])
@@ -594,8 +563,8 @@ class Stage2:
             lm = np.broadcast_to(np.asarray(lm, float), len(self.mu))
             sp = [self.scatter_spec(v) for v in lm]
         else:
-            lm = np.array([MUON.scattering_l(MUON.L_FINE, w) for w in W])
-            sp = [self.scatter_spec(MUON.L_FINE, w) for w in W]
+            lm = np.array([MUON.scattering_l(self.lgrid, w) for w in W])
+            sp = [self.scatter_spec(self.lgrid, w) for w in W]
         self._set_scatter(sp, lm)
         if TR is None: return None
         return [(t[0], t[1], t[2], t[3], t[4] * np.exp(lm[j] - old[j])) for j, t in enumerate(TR)]
@@ -680,6 +649,35 @@ class Stage2:
         out = self._ev_map(MCS.ev_grid, L)[0]
         self.log(f'  [ev-eval] {L.shape[1]} l values per muon: {time.time() - t0:.1f} s')
         return out
+
+    def momentum_update(self, c, TR):
+        """each muon's momentum posterior at (c, tracks TR) from its scattering: -2 log evidence E_i(l) (REML, ev_setup) on
+        the fitted true path lengths (set_scoord) plus the spectrum's -2 log prior given that the muon crosses the box
+        (calib.muon.l_prior on its true length); its mode by ev_newton, the posterior W_i on self.lgrid a Gaussian at the mode
+        with the curvature's sd, on the prior's support (no curvature there, or no finite evidence: the prior alone). Installs
+        each muon's scattering mixture over W_i (set_lm) and l's Gaussian row (set_l_prior). Returns (tracks warm-started at the
+        new scattering amplitude, |mean shift| / sd per muon, a dict of per-muon diagnostics)."""
+        lg, sp = self.lgrid, self.spectrum
+        sd_min = MUON.L_STEP / np.sqrt(12)                    # the grid's resolution
+        Lt = self.set_scoord(TR)
+        LP = np.stack([MUON.l_prior(L, sp) for L in Lt])
+        self.ev_setup(c, TR)
+        lo = np.array([lg[np.isfinite(v)][0] for v in LP]); hi = np.array([lg[np.isfinite(v)][-1] for v in LP])
+        prev = np.array([self._lmean.get(m['id'], m['amu']) for m in self.mu])
+        lmo, d2, _, nit = self.ev_newton(prev, lo, hi, np.log(sp['median']), sp['sd'])
+        curv = d2 > 0
+        sdl = np.sqrt(2 / np.where(curv, d2, 1.))
+        lpost = np.where(np.isfinite(LP), -0.5 * ((lg[None] - lmo[:, None]) / np.maximum(sdl, sd_min)[:, None]) ** 2, -np.inf)
+        noinfo = ~curv | ~np.isfinite(lpost).any(1)
+        lpost[noinfo] = LP[noinfo]
+        W = np.exp(lpost - lpost.max(1, keepdims=True)); W /= W.sum(1, keepdims=True)
+        mlp = W @ lg; slp = np.sqrt(np.maximum(W @ lg ** 2 - mlp ** 2, sd_min ** 2))
+        TR = self.set_lm(None, TR, W=W); self.set_l_prior(mlp, slp)
+        shift = np.abs(mlp - prev) / slp
+        self._lmean.update({m['id']: v for m, v in zip(self.mu, mlp)})
+        iml = np.argmax(lpost, 1)
+        return TR, shift, dict(mode=lmo, d2=d2, nit=nit, mean=mlp, sd=slp, W=W, noinfo=noinfo,
+                               edge=(iml == 0) | (iml == len(lg) - 1), ids=np.array([m['id'] for m in self.mu]))
 
     def ev_newton(self, l0, lo, hi, pmu, psd, iters=12, tol=1e-3):
         """per-muon mode of -2 log posterior g(l) = E(l) + ((l - pmu) / psd)^2 on [lo, hi] (E: the scattering evidence,
@@ -796,7 +794,7 @@ class Stage2:
             for nb, b in self.B.items():
                 js = np.array(b['js']); rows = np.arange(len(js)) if sel is None else np.where(sel[js])[0]
                 if not len(rows): continue
-                f = self.kern(nb, field, bool(self.marginal)); Bt = b['Bt']; nt = b['nt']; pad = nt - 1          # pad: an inert row
+                f = self.kern(nb, field, True); Bt = b['Bt']; nt = b['nt']; pad = nt - 1          # pad: an inert row
                 ref = b['ref'] if field else b['ref'][:4]
                 lam = np.zeros(nt, np.float32); lam[:len(js)] = LAM[js]
                 base = self.base(nb, TRB[nb])
@@ -808,7 +806,7 @@ class Stage2:
                             tuple(a[fx] for a in ref), np.float32(self.crt), jnp.asarray(lam[rb]), self.phij)
                     if field:
                         F = F + out[2]; g = g + out[3]; CB[0] = CB[0] + out[6]
-                        if self.marginal: b['dJr'] = b['dJr'].at[fx.reshape(-1)].set(out[7].reshape(-1, 3, 3))
+                        b['dJr'] = b['dJr'].at[fx.reshape(-1)].set(out[7].reshape(-1, 3, 3))
                     outs.append((out[0], out[1], out[4] if field else out[2]) + ((out[5], out[-1]) if field else ()))
                 cat = [np.asarray(jnp.concatenate([o[i] for o in outs]), np.float64)[:len(rows)] for i in range(len(outs[0]))]
                 dt, ch, c0 = cat[:3]
@@ -852,8 +850,7 @@ class Stage2:
         if stale.any(): timed('trace', self.refs, cf, TRB, jc=True, sel=stale)
         def field_pass():
             CB[0] = jnp.zeros(4, jnp.float32)
-            if self.marginal:
-                for b in self.B.values(): b['dJr'] = jnp.zeros((b['nt'] * max(b['st']['mask'].shape[1], 1), 3, 3), jnp.float32)
+            for b in self.B.values(): b['dJr'] = jnp.zeros((b['nt'] * max(b['st']['mask'].shape[1], 1), 3, 3), jnp.float32)
             return timed('field', run, True)
         F, g, chi2 = field_pass()
         bad = worse()
@@ -861,12 +858,11 @@ class Stage2:
             restore(bad); timed('trace', self.refs, cf, TRB, jc=True, sel=bad)     # pass again (subtracting the bad muons' terms is inf - inf
             F, g, chi2 = field_pass()                              # when their system was non-finite)
         self.cb = np.asarray(CB[0], np.float64)
-        if self.marginal:                                          # Laplace marginal: + sum log det, its field gradient
-            gld = np.zeros(KG)
-            for b in self.B.values():
-                ixj = jnp.asarray(b['idx']); gld[:K] += np.asarray(self.model.jr_vjp(cf, b['ref'][0][ixj], b['dJr'][ixj]), np.float64)
-            g = g - 0.5 * gld; chi2 = chi2 + LD.sum(); self.gld = gld
-        self.parts = dict(zip(('points', 'crt', 'charge', 'kprior'), self.cb.tolist()), logdet=float(LD.sum()) if self.marginal else 0.)
+        gld = np.zeros(KG)                                         # Laplace marginal: + sum log det, its field gradient
+        for b in self.B.values():
+            ixj = jnp.asarray(b['idx']); gld[:K] += np.asarray(self.model.jr_vjp(cf, b['ref'][0][ixj], b['dJr'][ixj]), np.float64)
+        g = g - 0.5 * gld; chi2 = chi2 + LD.sum(); self.gld = gld
+        self.parts = dict(zip(('points', 'crt', 'charge', 'kprior'), self.cb.tolist()), logdet=float(LD.sum()))
         if G:                                                      # the images' own information on the globals
             F[K:, K:] += self.Sg; g[K:] -= self.gg + self.Sg @ self.phi
             self.parts['image'] = float(2 * self.gg @ self.phi + self.phi @ self.Sg @ self.phi)
@@ -900,13 +896,13 @@ class Stage2:
                 F, g, chi2, TR = self.accumulate(c, TR, self.track_passes)
             return F, g, chi2, TR
         F, g, chi2, TR = acc(c, TR)
-        P = self.prior; cp = self.c_prior; obj = chi2 + (c - cp) @ P @ (c - cp)
+        P = self.prior; obj = chi2 + c @ P @ c
         stable = hook is None; stop, dec = 'iterations', np.nan
         for it in range(iters + 1):
             if report: report(it, c, chi2)
-            self.log('    objective parts: ' + ' '.join(f'{k} {v:.1f}' for k, v in self.parts.items()) + f' prior {(c - cp) @ P @ (c - cp):.1f}')
+            self.log('    objective parts: ' + ' '.join(f'{k} {v:.1f}' for k, v in self.parts.items()) + f' prior {c @ P @ c:.1f}')
             if it == iters: stop = 'iterations'; break
-            b = g - P @ (c - cp); dc = self.newton_step(F + P, b); dec = dc @ b          # Newton decrement
+            b = g - P @ c; dc = self.newton_step(F + P, b); dec = dc @ b          # Newton decrement
             stop = 'decrement'
             if self.G:
                 self.log(f"    globals {np.round(c[self.K:], 5).tolist()} -> step {np.round(dc[self.K:], 5).tolist()} | Newton decrement {dec:.4g}")
@@ -922,7 +918,7 @@ class Stage2:
                 t = 1.
                 while t >= 1 / 64:
                     c2 = c + t * dc
-                    F2, g2, chi22, TR2 = self.accumulate(c2, TR, self.track_passes); ob2 = chi22 + (c2 - cp) @ P @ (c2 - cp)
+                    F2, g2, chi22, TR2 = self.accumulate(c2, TR, self.track_passes); ob2 = chi22 + c2 @ P @ c2
                     self.log(f"    t {t:g}: dobj {ob2 - obj:+.1f} (quadratic model {-dec * t * (2 - t):+.1f}) | parts " + ' '.join(f'{k} {v:.1f}' for k, v in self.parts.items()))
                     if ob2 < obj: break
                     t /= 2
@@ -932,7 +928,7 @@ class Stage2:
             if not ok and stable: break
             if hook is not None:
                 TR, stable = hook(c, TR)
-                F, g, chi2, TR = acc(c, TR); obj = chi2 + (c - cp) @ P @ (c - cp)
+                F, g, chi2, TR = acc(c, TR); obj = chi2 + c @ P @ c
         if iters == 0:                                        # no step taken (e.g. the start's profiling): nothing to report
             self.gn_status = dict(converged=False, reason='no iterations run', warning='', stop='none', newton_dec=np.nan,
                                   min_eig=np.nan, n_floor_field=0, schur_min_eig=np.nan, schur_top='')
@@ -970,18 +966,14 @@ class Stage2:
         self.log(f"    trust region on the charge globals: undamped step {np.round(dc[ic], 4).tolist()} -> {np.round(d2[ic], 4).tolist()} (lam {hi:.3g})")
         return d2
 
-    def fit(self, c0=None, iters=12, chi2_cut=0., report=None):
-        """Field fit from c0 (default 0); with chi2_cut > 0, drop muons with chi2/dof above it and refit.
-        Returns c, F (+ prior: the inverse covariance), chi2, tracks, kept muon indices."""
+    def fit(self, c0=None, iters=12, report=None):
+        """Field fit from c0 (default 0) at the start tracks (init_tracks). Returns c, F (+ prior: the inverse covariance),
+        chi2, tracks."""
         c = np.zeros(self.KG)
         if c0 is not None: c0 = np.asarray(c0, float); c[:len(c0)] = c0
         if self.G: self.set_phi(c[self.K:])
         c, F, chi2, TR = self.gn(c, self.init_tracks(), iters, report)
-        keep = np.arange(len(self.mu))
-        if chi2_cut > 0:
-            keep, TR = self.cut(chi2_cut, TR)
-            c, F, chi2, TR = self.gn(c, TR, iters, report)
-        return c, F + self.prior, chi2, TR, keep
+        return c, F + self.prior, chi2, TR
 
     def cut(self, chi2_cut, TR):
         """drop the muons with chi2/dof (at the last field pass) above chi2_cut; returns the kept indices and their tracks."""

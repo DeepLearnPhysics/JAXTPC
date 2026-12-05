@@ -12,6 +12,7 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COSMIC = os.path.join(ROOT, 'closure', 'cosmic')
+MAKE_FIELD = "import common as C; from calib.truth import make_field; make_field({truth!r}, box=C.BOX, E0=C.E0, h=10.0)"
 
 
 def _run(args, tmp, timeout=1800):
@@ -26,7 +27,7 @@ def _run(args, tmp, timeout=1800):
 def test_stage1_stage2_bake(tmp_path):
     tmp = str(tmp_path)
     truth = os.path.join(tmp, 'truth.npz')
-    _run(['-c', f"from calib.truth import make_field; make_field({truth!r}, h=10.0)"], tmp)
+    _run(['-c', MAKE_FIELD.format(truth=truth)], tmp)
     out1 = os.path.join(tmp, 's1_0.npy')
     log1 = _run(['run_stage1.py', '--muons', '2', '--truth', truth, '--nseg', '648', '--group', '12', '--node-cm', '10',
                  '--coarse-cm', '', '--iters', '4', '--iters-final', '4', '--out', out1], tmp)
@@ -66,7 +67,7 @@ def test_stage1_fit_velocity_frame(tmp_path):
     lowers the image chi2 from its start."""
     tmp = str(tmp_path)
     truth = os.path.join(tmp, 'truth.npz')
-    _run(['-c', f"from calib.truth import make_field; make_field({truth!r}, h=10.0)"], tmp)
+    _run(['-c', MAKE_FIELD.format(truth=truth)], tmp)
     out1 = os.path.join(tmp, 's1_0.npy')
     log1 = _run(['run_stage1.py', '--muons', '1', '--truth', truth, '--nseg', '648', '--group', '12', '--node-cm', '10',
                  '--coarse-cm', '', '--iters', '4', '--iters-final', '4', '--sens', '', '--fit-scale', 'velocity_cm_us=1.03',

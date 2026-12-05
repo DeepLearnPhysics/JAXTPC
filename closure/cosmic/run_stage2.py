@@ -20,7 +20,8 @@ import common as C
 C.full_precision()
 from calib.potential import PotModel, n_coef
 from calib import muon as MUON
-from calib.stage2 import Stage2, recomb_params, inv_scaled
+from calib.charge import recomb_params
+from calib.stage2 import Stage2, inv_scaled
 from calib.truth import Truth
 
 ap = argparse.ArgumentParser()
@@ -28,7 +29,6 @@ ap.add_argument('--inputs', nargs='+', default=[], help='run_stage1 outputs (glo
 ap.add_argument('--only-file', default='', help='file of muon ids to keep (whitespace separated); others dropped')
 ap.add_argument('--pot-deg', type=int, default=16)
 ap.add_argument('--floor-um', type=float, default=1.0, help='isotropic point-error floor (float32 conditioning; the stage-1 transverse modes are >= ~0.3 um)')
-ap.add_argument('--kappa', type=float, default=0.048)
 ap.add_argument('--crt', type=float, default=4.0)
 ap.add_argument('--prior', type=float, default=50.0, help='mm per unit-RMS field mode')
 ap.add_argument('--recomb', default='modified_box', choices=['modified_box', 'emb'], help="stage 2's charge model: the simulator's recombination")
@@ -60,8 +60,8 @@ def log(*a):
     print(f'[{time.time() - _T[0]:6.0f}s]', *a, flush=True)
 
 
-PT = Truth(args.truth, C.BOX, T=C.T_K)
-MODEL = PotModel(args.pot_deg, C.BOX, T=C.T_K)
+PT = Truth(args.truth, C.BOX, E0=C.E0, T=C.T_K)
+MODEL = PotModel(args.pot_deg, C.BOX, E0=C.E0, T=C.T_K)
 K = MODEL.K
 
 # ---- truth projection on the model (the floor) and the evaluation grid --------------------------
@@ -101,7 +101,6 @@ def load_c(spec):
 def do_bake(c):
     import jax.numpy as jnp
     from calib.bake import bake, check
-    from calib.stage1 import to_global_mm
     from tools.simulation import DetectorSimulator
     bake(MODEL, c, args.bake, h=args.bake_h, log=log)
     ch = check(MODEL, c, args.bake)
@@ -110,14 +109,15 @@ def do_bake(c):
     # frame check: simulator(true track, baked D, nominal E) == simulator(no SCE, exactly traced apparent track)
     z = dict(np.load(args.bake)); z['E'] = np.zeros_like(z['E']); z['E'][0] = C.E0
     NSEG = 1620; rngb = np.random.RandomState(11); worst = 0.
+    DEDX_CHECK = float(MUON.dedx_along(np.log(C.SPECTRUM['median']), 0.))   # MeV/cm: a muon at the spectrum's median (any value works)
     sims = [DetectorSimulator(C.wire_cfg(), total_pad=NSEG, include_track_hits=False, differentiable=True, n_segments=NSEG,
                               segment_mask_margin_cm=5.0, **kw) for kw in ({'sce': z}, {})]
     for t in range(4):
         a, b = MODEL.lo + rngb.uniform(0.05, 0.95, 3) * MODEL.L, MODEL.lo + rngb.uniform(0.05, 0.95, 3) * MODEL.L
         rt = a + np.linspace(0, 1, NSEG)[:, None] * (b - a); ra = rt + MODEL.D(c, rt)
-        de = jnp.full(NSEG, 2.1 * np.linalg.norm(b - a) / NSEG, jnp.float32); dx = jnp.float32(10 * np.linalg.norm(b - a) / (NSEG - 1))
-        Sm = sims[0].forward_segments(sims[0].default_sim_params, jnp.asarray(to_global_mm(rt, LZ), jnp.float32), de, dx)
-        Sf = sims[1].forward_segments(sims[1].default_sim_params, jnp.asarray(to_global_mm(ra, LZ), jnp.float32), de, dx)
+        de = jnp.full(NSEG, DEDX_CHECK * np.linalg.norm(b - a) / NSEG, jnp.float32); dx = jnp.float32(10 * np.linalg.norm(b - a) / (NSEG - 1))
+        Sm = sims[0].forward_segments(sims[0].default_sim_params, jnp.asarray(C.FRAME.to_global_mm(rt), jnp.float32), de, dx)
+        Sf = sims[1].forward_segments(sims[1].default_sim_params, jnp.asarray(C.FRAME.to_global_mm(ra), jnp.float32), de, dx)
         worst = max(worst, max(float(jnp.abs(m_ - f_).max() / jnp.abs(f_).max()) for m_, f_ in zip(Sm, Sf)))
     log(f"[bake] simulator with the map vs field-free on the traced apparent track (4 tracks, 3 planes): max |dS|/max|S| {worst:.1e}")
 
@@ -129,8 +129,9 @@ files = list(dict.fromkeys(f for p in args.inputs for f in sorted(glob.glob(p)) 
 rng = np.random.RandomState(args.seed)
 MU, INVALID, NEXCESS = [], {}, 0
 from summaries import load_all
+RP_SIM = recomb_params(C.wire_cfg(), 'modified_box')     # the stage-1 image model's recombination (the config's)
 SUMS = {}
-for S_ in load_all(files, LZ, log=log): SUMS.update(S_)   # a muon id in several inputs: the last input's summary
+for S_ in load_all(files, C.FRAME, RP_SIM, C.E0, log=log): SUMS.update(S_)   # a muon id in several inputs: the last input's summary
 for i, sm in SUMS.items():
     if ONLY is not None and i not in ONLY: continue
     if isinstance(sm, str): INVALID.setdefault(sm, []).append(i); continue
@@ -146,12 +147,12 @@ TM = dict(load=time.time() - _T0, mom=0.)
 
 
 _T1 = time.time()
-S2 = Stage2(MODEL, MU, RECOMB, args.recomb, kappa=args.kappa, crt_cm=args.crt, floor_um=args.floor_um, prior_mm=args.prior,
+S2 = Stage2(MODEL, MU, RECOMB, spectrum=C.SPECTRUM, kappa=C.KAPPA, crt_cm=args.crt, floor_um=args.floor_um, prior_mm=args.prior,
             track_passes=args.track_passes, track_tol=args.track_tol, gn_tol=args.gn_tol,
             globals_=[v for v in args.globals.split(',') if v], glob_sd=args.glob_sd, glob_step=args.glob_step, log=log)
 TM['prepare'] = time.time() - _T1; _T2 = time.time()
 _a = np.array([m['asd'] for m in S2.mu])
-log(f"[momentum] each muon's log entry momentum: the spectrum {MUON.SPECTRUM} given that it crosses the box (prior sd in ln p "
+log(f"[momentum] each muon's log entry momentum: the spectrum {C.SPECTRUM} given that it crosses the box (prior sd in ln p "
     f"pct 10,50,90 {np.round(np.percentile(_a, [10, 50, 90]), 3)}); then its own scattering evidence after each field step")
 if S2.G:
     _Sg = sum(m['Sg'] for m in S2.mu)
@@ -167,49 +168,27 @@ if S2.G:
     for nm, v in _kv(args.glob_init).items(): c_init[K + S2.gnames.index(nm)] = float(v)
     if args.glob_init: log(f"[globals] start {dict(zip(S2.gnames, c_init[K:]))}")
 rep_ = lambda it, c_, ch: log(f"  it {it}: chi2 {ch:.1f}  field err p68 {err(c_)[0]:.2f} mm max {err(c_)[1]:.1f} mm")
-c, Fp, chi2, TR, _ = S2.fit(c_init, 0, 0., report=rep_)      # the start: tracks profiled, no field step yet
+c, Fp, chi2, TR = S2.fit(c_init, 0, report=rep_)      # the start: tracks profiled, no field step yet
 DIAG = {}
 
-# Each muon's scattering information on its log entry momentum l: -2 log evidence E_i(l) (REML: all nuisances
-# integrated) with the CSDA scattering covariance at l, field and globals at the current fit, from one trace
-# (Stage2.ev_setup, calib.mcs). The mode of E_i(l) - 2 log prior (the spectrum given that the muon crosses the box) by
-# bounded Newton with exact derivatives; the posterior W_i on calib.muon.L_FINE is a Gaussian at the mode with the
-# curvature's sd, on the prior's support. W_i gives l's Gaussian row (mean, sd) and the scattering covariance (the exact
-# mixture over W_i). The charge's l dependence (CSDA dE/dx) is in the joint fit itself. The posteriors are updated
-# after every accepted field step of one Gauss-Newton run, which stops once the step is below --gn-tol and the means
-# are stable; then the chi2 cut and a refit.
-lfine = MUON.L_FINE
-sd_min = 0.01 / np.sqrt(12)                                             # the fine grid's resolution
-MPREV = {m['id']: m['amu'] for m in S2.mu}                              # by id: gn or the cut may drop muons
+# Each muon's momentum posterior from its scattering (Stage2.momentum_update), after every accepted field step of one
+# Gauss-Newton run, which stops once the step is below --gn-tol and the means are stable; then the chi2 cut and a refit.
 NUP = [0]
 
 
 def mom_update(c, TR):
-    """the momentum posteriors at (c, TR): installs each muon's scattering mixture and l row; returns the warm-started
-    tracks and the mean shifts / sd."""
+    """Stage2.momentum_update at (c, TR), logged (and compared with the true momenta); returns the warm-started tracks
+    and the mean shifts / sd."""
     r = NUP[0]; NUP[0] += 1
     ptrue = np.array([m.get('p', np.nan) for m in S2.mu])
     t_mom = time.time()
-    Lt = S2.set_scoord(TR)                                              # the scattering on the fitted true path lengths
-    LP = np.stack([MUON.l_prior(L) for L in Lt])                        # crosses the box: on the true length
-    S2.ev_setup(c, TR)                                                  # one trace; the evidence at any l from it
-    lo = np.array([lfine[np.isfinite(v)][0] for v in LP]); hi = np.array([lfine[np.isfinite(v)][-1] for v in LP])
-    sp_ = MUON.SPECTRUM
-    lmo, d2, _, nit = S2.ev_newton(np.array([MPREV[m['id']] for m in S2.mu]), lo, hi, np.log(sp_['median']), sp_['sd'])
-    sdl = np.where(d2 > 0, np.sqrt(2 / np.where(d2 > 0, d2, 1)), 0.3)
-    DIAG.update({f'mcs_mode{r}': lmo, f'mcs_d2{r}': d2, f'mcs_nit{r}': nit})
-    lpost = np.where(np.isfinite(LP), -0.5 * ((lfine[None] - lmo[:, None]) / np.clip(sdl, sd_min, None)[:, None]) ** 2, -np.inf)
-    noinfo = ~np.isfinite(lpost).any(1)                                 # no finite evidence where the prior allows: prior only
-    lpost[noinfo] = LP[noinfo]
-    W = np.exp(lpost - lpost.max(1, keepdims=True)); W /= W.sum(1, keepdims=True)
-    mlp = W @ lfine; slp = np.sqrt(np.maximum(W @ lfine ** 2 - mlp ** 2, sd_min ** 2))
-    TR = S2.set_lm(None, TR, W=W); S2.set_l_prior(mlp, slp)
+    TR, shift, info = S2.momentum_update(c, TR)
     TM['mom'] += time.time() - t_mom
-    shift = np.abs(mlp - np.array([MPREV[m['id']] for m in S2.mu])) / slp; MPREV.update({m['id']: v for m, v in zip(S2.mu, mlp)})
-    iml = np.argmax(lpost, 1); edge = (iml == 0) | (iml == len(lfine) - 1)
+    W, mlp, slp, lfine = info['W'], info['mean'], info['sd'], S2.lgrid
+    DIAG.update({f'mcs_mode{r}': info['mode'], f'mcs_d2{r}': info['d2'], f'mcs_nit{r}': info['nit']})
     msg = (f"[mcs] update {r} ({time.time() - t_mom:.1f} s): posterior sd(ln p) pct 10,50,90 {np.round(np.percentile(slp, [10, 50, 90]), 3)}; mean shift / sd pct "
-           f"50,95,max {np.round(np.percentile(shift, [50, 95, 100]), 2)}; {noinfo.sum()} muons without scattering information; "
-           f"posterior mode at the grid edge for {edge.sum()}")
+           f"50,95,max {np.round(np.percentile(shift, [50, 95, 100]), 2)}; {info['noinfo'].sum()} muons without scattering information; "
+           f"posterior mode at the grid edge for {info['edge'].sum()}")
     if np.isfinite(ptrue).all():
         lt = np.log(ptrue); z = (lt - mlp) / slp
         pit = np.array([W[i, lfine <= lt[i]].sum() for i in range(len(lt))])

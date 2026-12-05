@@ -18,14 +18,14 @@ from scipy.ndimage import spline_filter
 from calib.trace import trace
 from calib.drift import drift_velocity
 
-E0 = 500.
 # Normalisation of the textbook density: the maximum space-charge potential, in volts, of the
 # original closure truth (61^3 solve), kept so existing datasets stay valid.
 PHI_MAX_V = 3432.1171448686455
 
 
-def make_field(path, h=1.25, box=(200., 400., 500.), phi_max=PHI_MAX_V, rho=None, bc=None):
-    """Solve for a truth on an h-cm grid and save E (3, nx, ny, nz) V/cm, h, n.
+def make_field(path, *, box, E0, h=1.25, phi_max=PHI_MAX_V, rho=None, bc=None):
+    """Solve for a truth on an h-cm grid over ``box`` (LX, LY, LZ cm) at nominal field E0 (V/cm) and save
+    E (3, nx, ny, nz) V/cm, h, n, E0.
 
     rho(x, y, z) -> space-charge density (any units; the solution is scaled so its maximum potential
     is phi_max volts); default the textbook x / LX. bc(x, y, z) -> potential (volts, unscaled) on the
@@ -54,18 +54,24 @@ def make_field(path, h=1.25, box=(200., 400., 500.), phi_max=PHI_MAX_V, rho=None
         phi += g
     E = -np.stack(np.gradient(phi, *ax, edge_order=2), 0)
     E[0] += E0
-    np.savez(path, E=E.astype(np.float32), h=np.array(hh), n=np.array(n))
+    np.savez(path, E=E.astype(np.float32), h=np.array(hh), n=np.array(n), E0=np.float64(E0))
     return path
 
 
 class Truth:
     """D(r), |E|(r) of a gridded truth field (``make_field`` output), on the JAX default device."""
 
-    def __init__(self, path, box=(200., 400., 500.), *, T, steps=256, chunk=2048):
-        """T: argon temperature (K) of the drift velocity."""
+    def __init__(self, path, box, *, E0, T, steps=256, chunk=2048):
+        """box: (LX, LY, LZ) cm of the field's grid; E0: nominal field (V/cm), the one the field was made at (checked
+        against the file's E0 where it records one); T: argon temperature (K) of the drift velocity."""
         LX, LY, LZ = box
         z = np.load(path)
+        if 'E0' in z and float(z['E0']) != float(E0):
+            raise ValueError(f'{path}: truth made at E0 = {float(z["E0"])} V/cm, not {E0}')
         h = np.asarray(z['h'], float)
+        span = (np.asarray(z['n']) - 1) * h
+        if not np.allclose(span, box, rtol=1e-9, atol=1e-9):
+            raise ValueError(f'{path}: grid spans {span.tolist()} cm, not the box {list(box)}')
         self.lo = np.array([0., -LY / 2, 0.]); self.hi = np.array([LX, LY / 2, LZ])
         self.steps, self.chunk, self.v0 = steps, chunk, float(drift_velocity(E0, T))
         co = [spline_filter(np.asarray(z['E'][c], np.float64), order=3, mode='mirror') for c in range(3)]

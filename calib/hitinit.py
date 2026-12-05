@@ -18,14 +18,14 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
-PITCH_MM = 3.0
 
 
-def probe_geometry(forward, nseg, tick_mm, rng=None):
-    """forward(pos (nseg,3) mm, de (nseg,), dx) -> per-plane images. Returns per plane M (2, 4):
-    (wire, tick) = M @ [x, y, z, 1] (global mm)."""
+def probe_geometry(forward, nseg, lo_mm, hi_mm, rng=None):
+    """forward(pos (nseg,3) mm, de (nseg,), dx) -> per-plane images; point deposits at 10 random positions uniform in the
+    global box [lo_mm, hi_mm] (inside the volume). Returns per plane M (2, 4): (wire, tick) = M @ [x, y, z, 1] (global mm),
+    and the largest residual of the affine fit."""
     rng = np.random.RandomState(0) if rng is None else rng
-    P = np.stack([rng.uniform(-1800, -200, 10), rng.uniform(-1700, 1700, 10), rng.uniform(-2200, 2200, 10)], 1)
+    P = np.stack([rng.uniform(a, b, 10) for a, b in zip(lo_mm, hi_mm)], 1)
     rows = []
     for p in P:
         de = 100.0 / nseg                                # MeV per deposit; dx so dE/dx = 2 MeV/cm (a low dE/dx recombines to zero charge)
@@ -60,12 +60,12 @@ def hits(obs, thr=5.0, max_hits=3000, rng=None):
     return out
 
 
-def _to_mm(M, tick_mm):
-    """affine map in plane mm units: u = D @ M, D = diag(pitch, tick_mm)."""
-    return np.diag([PITCH_MM, tick_mm]) @ M
+def _to_mm(M, pitch_mm, tick_mm):
+    """affine map in plane mm units: u = D @ M, D = diag(pitch_mm, tick_mm)."""
+    return np.diag([pitch_mm, tick_mm]) @ M
 
 
-def charge_curve(obs, M, A, B, thr=5.0, deg=4, nf=101, min_span_frac=0.15, c_mm=10.0):
+def charge_curve(obs, M, A, B, pitch_mm, thr=5.0, deg=4, nf=101, min_span_frac=0.15, c_mm=10.0):
     """Smooth 3D curve (nf, 3) global mm from cross-plane cumulative-charge matching between the ends A, B (used for
     the wire windows and the orientation only; the curve's own ends come from the fit).
     Per plane wire_p(f) from the cumulative |obs| > thr sd per wire; per f the weighted least squares point
@@ -86,7 +86,7 @@ def charge_curve(obs, M, A, B, thr=5.0, deg=4, nf=101, min_span_frac=0.15, c_mm=
         if c[-1] <= 0: W.append(None); T.append(None); SP.append(0.); continue
         c = (c - 0.5 * qw) / c[-1]; k = qw > 0
         W.append(np.interp(fk, c[k], w[k])); T.append(np.interp(fk, c[k], tick[k])); SP.append(abs(span))
-    use = [p for p in range(len(M)) if W[p] is not None and SP[p] * PITCH_MM >= min_span_frac * L]
+    use = [p for p in range(len(M)) if W[p] is not None and SP[p] * pitch_mm >= min_span_frac * L]
     if len(use) < 2: use = sorted(range(len(M)), key=lambda p: -SP[p])[:2]
     pb = int(np.argmax(SP)); N = np.zeros((nf, 3))
     for j in range(nf):
@@ -108,14 +108,16 @@ def resample(P, n):
     return np.stack([np.interp(sg, cum, P[:, k]) for k in range(3)], 1)
 
 
-def hit_start(obs, M, tick_mm, nseg, node_cm=20.0, thr=5.0, ext_mm=0.0, rng=None, init='chord'):
+def hit_start(obs, M, pitch_mm, tick_mm, nseg, box_mm, node_cm=20.0, thr=5.0, ext_mm=0.0, rng=None, init='chord'):
     """Start for calib.stage1.Stage1.fit: A0, B0 (global mm), points (nseg, 3), length (cm), info.
+    M: probe_geometry's maps; pitch_mm: the planes' wire spacing; tick_mm: drift per tick; box_mm: (lo, hi) the volume in
+    global mm (the nodes are bounded to it + 10 cm).
     init: the initial nodes of the polyline least squares, 'chord' (the straight line) or 'charge' (charge_curve)."""
     H = hits(obs, thr, rng=rng)
-    Mm = [_to_mm(m, tick_mm) for m in M]
-    U = [np.stack([PITCH_MM * h[0], tick_mm * h[1]], 1) for h in H]
+    Mm = [_to_mm(m, pitch_mm, tick_mm) for m in M]
+    U = [np.stack([pitch_mm * h[0], tick_mm * h[1]], 1) for h in H]
     W = [h[2] for h in H]
-    TREE = [cKDTree(h[3] * np.array([PITCH_MM, tick_mm])) for h in H]   # all hits
+    TREE = [cKDTree(h[3] * np.array([pitch_mm, tick_mm])) for h in H]   # all hits
     # straight line from the per-plane principal axes
     rows, rhs = [], []
     for m, u, w in zip(Mm, U, W):
@@ -134,7 +136,7 @@ def hit_start(obs, M, tick_mm, nseg, node_cm=20.0, thr=5.0, ext_mm=0.0, rng=None
     K = max(2, int(round(L / (10 * node_cm))) + 1)
     N0 = A[None] + np.linspace(0, 1, K)[:, None] * (B - A)[None]
     if init == 'charge':                                 # initial nodes on the smooth charge-matched curve (hits LSQ refines)
-        N0 = resample(charge_curve(obs, M, A, B, thr)[0], K)
+        N0 = resample(charge_curve(obs, M, A, B, pitch_mm, thr)[0], K)
 
     def resid(th):
         N = th.reshape(K, 3); r = []
@@ -152,7 +154,7 @@ def hit_start(obs, M, tick_mm, nseg, node_cm=20.0, thr=5.0, ext_mm=0.0, rng=None
         return np.concatenate(r)
 
     NS = 20
-    lo = np.array([-2100., -2100., -2600.]); hi_ = np.array([100., 2100., 2600.])
+    lo = np.asarray(box_mm[0], float) - 100.; hi_ = np.asarray(box_mm[1], float) + 100.
     x0 = np.clip(N0, lo + 1, hi_ - 1).ravel()
     sol = least_squares(resid, x0, loss='soft_l1', f_scale=3.0, max_nfev=200, bounds=(np.tile(lo, K), np.tile(hi_, K)))
     N = sol.x.reshape(K, 3)
