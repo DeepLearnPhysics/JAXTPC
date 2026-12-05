@@ -142,7 +142,7 @@ Integration tests and physics validation (`tools/simulation.py`). Tests marked `
 | Y-plane signal polarity | Collection plane has net positive signal |
 | Diffusion broadens with distance | Longer drift gives wider signal spread |
 
-### test_fit_hooks.py (8 tests)
+### test_fit_hooks.py (9 tests)
 
 Fitting hooks (`docs/differentiable/gauss-newton.md`) on small `test_sce.sce_cfg` detectors, N = 64 segments.
 
@@ -151,6 +151,7 @@ Fitting hooks (`docs/differentiable/gauss-newton.md`) on small `test_sce.sce_cfg
 | Mask margin | deposits 0.5 cm past the anode / cathode are dropped with margin 0 and kept with margin 1 cm; in-range signals identical; past-anode deposits render as at the anode, both drift directions (2); margin < 0 or > 0 with two volumes → `ValueError` |
 | Factorised forward == `forward_segments` | `accumulate_response_signals` of `intensity × response_patch` reproduces every plane, value and JVP (track end points + uniform SCE displacement); every (volume, plane) on a two-volume detector |
 | Refusals | EMB, and a simulator without `differentiable=True, n_segments` → `ValueError` |
+| EMB on `forward_segments` | warns once per simulator (segments carry no direction) |
 
 ### Pipeline fixtures
 

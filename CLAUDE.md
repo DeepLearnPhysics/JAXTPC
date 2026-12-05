@@ -47,7 +47,7 @@ JAXTPC/
 │   ├── scan_values.py         # CPU-only values + config patch + plots
 │   ├── find_optimal_chunks.py # Two-pass timing → response_chunk, hits_chunk
 │   └── threshold_analysis.py  # Post-sim sweep → threshold_adc, hits_threshold
-├── tests/                     # Pytest suite (408 tests, CPU-only, synthetic data)
+├── tests/                     # Pytest suite (409 tests, CPU-only, synthetic data)
 │   └── conftest.py            # Fixtures: jax_key, minimal_detector_config, ...
 ├── viewer/                    # Interactive 3D/2D HTML viewer + GIF export
 │   ├── serve_viewer.py        # Local HTTP server with byte-range HDF5 support

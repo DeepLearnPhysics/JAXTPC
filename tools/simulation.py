@@ -20,6 +20,7 @@ recompilation. Volume iteration uses lax.scan (default) or vmap.
 """
 
 import os
+import warnings
 
 import numpy as np
 import jax
@@ -1137,7 +1138,18 @@ class DetectorSimulator:
 
         Positions are in GLOBAL coordinates — transformed to local per volume
         internally. Can be called inside jax.grad.
+
+        Segments carry no direction: every segment has theta = phi = 0, a track along
+        global +z. Under EMB recombination the angular term is therefore evaluated for that
+        fixed direction (90 deg to the nominal field without SCE, i.e. beta_90), not the
+        segment's own; a warning is given once per simulator. Modified Box has no angular
+        term.
         """
+        if self.recomb_model == 'emb' and not getattr(self, '_warned_emb_segments', False):
+            self._warned_emb_segments = True
+            warnings.warn("forward_segments: segments carry no direction (theta = phi = 0, a track "
+                          "along z); EMB's angular term is evaluated for that direction, not the "
+                          "segment's own", stacklevel=2)
         cfg = self._sim_config
         stacked_deps = self._segments_to_stacked(positions_mm, de, dx)
         self._check_sce_params(params)

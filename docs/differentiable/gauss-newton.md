@@ -19,5 +19,6 @@ S_k = accumulate_response_signals(wi, ti, inten, C, m.num_wires, m.num_time, m.k
 
 `segment_mask_margin_cm=m` (constructor, single-volume detectors) keeps deposits up to `m` cm
 outside the volume's x range, for apparent positions just past the anode or cathode; a deposit
-past the anode is rendered at the anode. The segment forwards carry no track angles, so
-`forward_segments_local` refuses EMB recombination.
+past the anode is rendered at the anode. The segment forwards carry no track angles
+(theta = phi = 0, a track along z), so `forward_segments_local` refuses EMB recombination;
+`forward_segments` evaluates EMB's angular term for that fixed direction and warns once.

@@ -158,6 +158,18 @@ def test_local_forward_refuses_emb():
         sim.forward_segments_local(sim.default_sim_params, jnp.zeros((N, 3)), jnp.zeros(N), 3.0)
 
 
+def test_forward_segments_warns_once_under_emb():
+    """forward_segments under EMB: segments carry no direction, so it warns, once per simulator."""
+    import warnings
+    sim = make_sim(sce_cfg(two_volumes=False, model='emb'))
+    args = (sim.default_sim_params, jnp.zeros((N, 3)), jnp.zeros(N), 3.0)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter('always')
+        sim.forward_segments(*args)
+        sim.forward_segments(*args)
+    assert sum('carry no direction' in str(x.message) for x in w) == 1
+
+
 def test_hooks_need_the_differentiable_simulator():
     sim = DetectorSimulator(sce_cfg(two_volumes=False), include_track_hits=False,
                             total_pad=N, response_chunk_size=N)
