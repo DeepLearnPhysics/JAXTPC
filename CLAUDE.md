@@ -47,7 +47,7 @@ JAXTPC/
 │   ├── scan_values.py         # CPU-only values + config patch + plots
 │   ├── find_optimal_chunks.py # Two-pass timing → response_chunk, hits_chunk
 │   └── threshold_analysis.py  # Post-sim sweep → threshold_adc, hits_threshold
-├── tests/                     # Pytest suite (378 tests, CPU-only, synthetic data)
+├── tests/                     # Pytest suite (400 tests, CPU-only, synthetic data)
 │   └── conftest.py            # Fixtures: jax_key, minimal_detector_config, ...
 ├── viewer/                    # Interactive 3D/2D HTML viewer + GIF export
 │   ├── serve_viewer.py        # Local HTTP server with byte-range HDF5 support
@@ -138,7 +138,7 @@ For each event, per volume, per plane:
 
 1. **Recombination** (`recombination.py`): Energy deposits → ionization electrons (Q) + scintillation photons (L). Three models via `compute_quanta()`:
    - *Modified Box* (ArgoNeuT): ξ = β/(ρ·E) · dE/dx — no angular dependence
-   - *EMB* (ICARUS 2024): adds angular correction β_eff(φ) — tracks parallel to E-field recombine more
+   - *EMB* (ICARUS 2024): adds angular correction β_eff(φ) — tracks parallel to E-field recombine more; φ = `physics.track_field_angle` (atan2 with a safe norm: finite gradients for a track parallel to E and at E = 0)
    - The two Box models share R = ln(max(α + ξ, 1)) / ξ (`xi_fn`)
    - *Birks* (ICARUS 2004): R = A_B / (1 + k_B/(ρ·E) · dE/dx), given directly (`survival_fn`)
    - All share: Q = N_i × R; L = ΔE/W_ph − Q
