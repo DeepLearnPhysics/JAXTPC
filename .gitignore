@@ -25,5 +25,8 @@ tests/golden/data/
 site/
 .cache/
 
+# closure test data (a symlink to the data directory)
+closure/cosmic/scans
+
 # example run outputs
 examples/*/outputs/
