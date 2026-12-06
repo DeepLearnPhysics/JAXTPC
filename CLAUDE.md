@@ -47,7 +47,7 @@ JAXTPC/
 │   ├── scan_values.py         # CPU-only values + config patch + plots
 │   ├── find_optimal_chunks.py # Two-pass timing → response_chunk, hits_chunk
 │   └── threshold_analysis.py  # Post-sim sweep → threshold_adc, hits_threshold
-├── tests/                     # Pytest suite (400 tests, CPU-only, synthetic data)
+├── tests/                     # Pytest suite (409 tests, CPU-only, synthetic data)
 │   └── conftest.py            # Fixtures: jax_key, minimal_detector_config, ...
 ├── viewer/                    # Interactive 3D/2D HTML viewer + GIF export
 │   ├── serve_viewer.py        # Local HTTP server with byte-range HDF5 support
@@ -75,6 +75,7 @@ Central class with two execution paths:
 - **`process_event(deposits, key)`** — Production path. Uses `jax.lax.fori_loop` for batched response accumulation with bounded peak memory. Supports noise, electronics, digitization, and track labeling inside a single JIT function. Returns `(response_signals, track_hits_raw, deposits_with_charge)`.
 - **`forward(params, deposits)`** — Differentiable path. Uses `jax.remat` for memory-efficient reverse-mode gradients through all physics parameters (velocity, lifetime, diffusion, recombination). Requires `differentiable=True, n_segments=N` at construction.
 - **`forward_segments(params, positions_mm, de, dx)`** — Lightweight differentiable forward for segment-like data; masks volumes by position range (no numpy splitting, fully traceable).
+- **`forward_segments_local`** + `response_patch` + `patch_meta` — `forward_segments` in factorised form (per-deposit response inputs + kernel patch) for Gauss-Newton fits; `segment_mask_margin_cm` widens the segment volume mask. See `docs/differentiable/gauss-newton.md`.
 - **`process_event_light(deposits)`** — Compute per-segment charge and scintillation photons only (no wire response).
 
 Construction builds per-volume closures for SCE, response, electronics, noise, digitization, and track hits. These are unrolled at trace time (volume/plane loops), so `(vol_idx, plane_idx)` dict lookups work inside JIT. Volumes with zero deposits contribute nothing because the single padding mask in `compute_volume_physics` zeroes all charges when `n_actual=0` (all volumes run with uniform shapes; there is no conditional skip).

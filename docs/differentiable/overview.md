@@ -66,6 +66,8 @@ masked_de = padded_de * vol_mask
 x_local   = vol.drift_direction * (vol.x_anode_cm * 10.0 - padded_pos[:, 0])
 ```
 
+For Gauss-Newton fits, see [Gauss-Newton hooks](gauss-newton.md) (factorised forward, mask margin).
+
 ## What carries gradients
 
 Gradients flow through the physics scalars carried in `SimParams`:
@@ -172,3 +174,4 @@ see [optimization](optimization.md) and
 - [Optimization](optimization.md) — end-to-end gradient fitting loop.
 - [Losses](losses.md) — differentiable signal-comparison losses.
 - [Particle generation](particle-generation.md) — differentiable muon tracks.
+- [Gauss-Newton hooks](gauss-newton.md) — factorised forward.

@@ -579,6 +579,18 @@ class SimParams(NamedTuple):
     sce_models: Any                 # efield_distortions.SCEMaps (SCE on) or None (off); swappable per call
 
 
+class PatchMeta(NamedTuple):
+    """Where a response patch (DetectorSimulator.response_patch) lands on one wire plane: cell
+    (i, j) of a deposit's (kW, kH) patch adds to wire wire_idx - wire_zero_bin + i, tick
+    time_idx - time_zero_bin + j; cells outside (num_wires, num_time) are dropped."""
+    kW: int
+    kH: int
+    wire_zero_bin: int
+    time_zero_bin: int
+    num_wires: int
+    num_time: int
+
+
 class SCEOutputs(NamedTuple):
     """Raw outputs from SCE correction map query."""
     efield_correction: jnp.ndarray  # (N, 3) dimensionless, E_local / |E_nominal|, GLOBAL axis orientation
