@@ -101,7 +101,7 @@ def test_map_value_gradient_matches_finite_difference(grad_setup, chan, h):
     for flat in np.argsort(-np.abs(gt).ravel())[:3]:
         idx = (0,) + np.unravel_index(flat, gt.shape) + (chan,)
         fd = (float(loss(m0.at[idx].add(h))) - float(loss(m0.at[idx].add(-h)))) / (2 * h)
-        assert fd == pytest.approx(float(g[idx]), rel=0.05, abs=0.02 * np.abs(gt).max()), idx
+        assert fd == pytest.approx(float(g[idx]), rel=0.05, abs=0.02 * float(np.abs(gt).max())), idx
 
 
 def test_differentiable_matches_production_with_map(tmp_path, compact_detector, synthetic_tracks):
