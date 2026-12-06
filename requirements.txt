@@ -11,6 +11,7 @@ h5py
 hdf5plugin          # required to READ production output (default blosc-zstd codec)
 pyyaml
 pillow              # viewer GIF/MP4 export
+threadpoolctl       # calib: single-threaded BLAS for the per-muon host work
 
 # Dev tooling
 nbstripout           # clears notebook outputs on commit; run `nbstripout --install --attributes .gitattributes` once per clone
