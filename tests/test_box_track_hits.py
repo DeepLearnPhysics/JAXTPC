@@ -5,8 +5,8 @@ tests guard that the box path:
   1. activates via TrackHitsConfig.box_enabled (config, not env),
   2. produces output structurally identical and numerically equivalent to the
      sort-merge fallback (so downstream consumers can't tell which ran), and
-  3. raises maxg_overflow (caught/logged/reprocessed by run_batch) when a
-     group_id would exceed the box capacity instead of silently clipping.
+  3. raises CapacityOverflow('maxg_overflow') (run_batch skips the event) when
+     a group_id would exceed the box capacity instead of silently clipping.
 
 CPU-only, synthetic deposits, but needs the wire response kernels.
 """
@@ -15,6 +15,7 @@ import jax
 import pytest
 
 from tools.config import create_sim_config, create_track_hits_config
+from tools.errors import CapacityOverflow
 from tools.loader import build_deposit_data
 from tools.simulation import DetectorSimulator
 
@@ -78,12 +79,13 @@ def _deposits(wire_config):
     return dep, n_groups
 
 
-def _run(wire_config, box_enabled, maxg=2000):
-    tc = create_track_hits_config(max_keys=200_000, hits_chunk_size=HITS_CHUNK,
+def _run(wire_config, box_enabled, maxg=2000, max_keys=200_000, **sim_kw):
+    tc = create_track_hits_config(max_keys=max_keys, hits_chunk_size=HITS_CHUNK,
                                   inter_thresh=1.0, box_enabled=box_enabled,
                                   maxg=maxg, box_bw=16, box_btw=96)
     sim = DetectorSimulator(wire_config, track_config=tc, total_pad=TOTAL_PAD,
-                            response_chunk_size=RESP_CHUNK, include_track_hits=True)
+                            response_chunk_size=RESP_CHUNK, include_track_hits=True,
+                            **sim_kw)
     dep, n_groups = _deposits(wire_config)
     _, track_hits, _ = sim.process_event(dep, key=jax.random.PRNGKey(0))
     return track_hits, n_groups
@@ -123,9 +125,23 @@ def test_box_matches_merge(wire_config):
 
 
 def test_maxg_overflow_raises(wire_config):
-    """maxg below the group count raises (not silent clip); message classifiable."""
-    with pytest.raises(RuntimeError, match="maxg overflow"):
+    """maxg below the group count raises CapacityOverflow (not silent clip)."""
+    with pytest.raises(CapacityOverflow, match="maxg overflow") as e:
         _run(wire_config, box_enabled=True, maxg=5)
+    assert e.value.reason == 'maxg_overflow'
+
+
+@pytest.mark.parametrize('box', [False, True])
+def test_max_keys_overflow_raises(wire_config, box):
+    with pytest.raises(CapacityOverflow, match="track_hits overflow") as e:
+        _run(wire_config, box_enabled=box, max_keys=10)
+    assert e.value.reason == 'max_keys_overflow'
+
+
+def test_max_buckets_overflow_raises(wire_config):
+    with pytest.raises(CapacityOverflow, match="Bucket overflow") as e:
+        _run(wire_config, box_enabled=True, use_bucketed=True, max_active_buckets=1)
+    assert e.value.reason == 'max_buckets_overflow'
 
 
 @pytest.mark.parametrize("readout,dims", [

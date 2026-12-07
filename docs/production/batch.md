@@ -21,7 +21,7 @@ so `tools/` and `production/` import cleanly).
 
 Sizing the simulator by hand is error-prone: `total_pad`, `max_keys`, the
 `fori_loop` chunk sizes, and the box `maxg` all have to be large enough for the
-densest event in the dataset or that event crashes or gets logged and skipped
+densest event in the dataset or that event is skipped
 (see [capacities](../concepts/capacities.md)). The profiler measures the data
 and emits a config so you don't have to guess:
 
@@ -197,4 +197,4 @@ Tiered routing requires the box track-hits path (the default; disabled by
   `max_keys`, `maxg`, and the overflow failure modes.
 - [Data formats](data-formats.md) — the on-disk sensor/hits/step_deposit schema.
 - [Profiler](profiler.md) — how the production config is generated.
-- [Scaling](scaling.md) — running many processes, overflow logs.
+- [Scaling](scaling.md) — running many processes, skipped events.

@@ -216,6 +216,28 @@ def write_input_files(f, record):
             g.create_group(name).attrs.update(d)
 
 
+SKIPPED_INT_FIELDS = ('entry', 'event_id', 'job_id', 'job_event')
+SKIPPED_STR_FIELDS = ('reason', 'detail')
+
+
+def write_skipped(f, rows):
+    """skipped/: one row per event left out of the file, in entry order.
+
+    ``rows`` are ``(entry, event_id, job_id, job_event, reason, detail)``
+    tuples. Written in every file, zero-length when nothing was skipped.
+    entry, event_id, job_id, job_event are int64 (job ids -1 without
+    /dprod); reason and detail are variable-length UTF-8 strings.
+    """
+    rows = sorted(rows, key=lambda r: r[0])
+    cols = list(zip(*rows)) if rows else [()] * 6
+    g = f.create_group('skipped')
+    for k, c in zip(SKIPPED_INT_FIELDS, cols[:4]):
+        _put(g, k, np.array(c, dtype=np.int64))
+    for k, c in zip(SKIPPED_STR_FIELDS, cols[4:]):
+        g.create_dataset(k, data=np.array(c, dtype=object),
+                         dtype=h5py.string_dtype('utf-8'))
+
+
 # =============================================================================
 # Per-event writers
 # =============================================================================

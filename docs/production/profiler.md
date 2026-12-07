@@ -2,8 +2,8 @@
 
 The production simulator compiles **once** for fixed array shapes, so every
 buffer it allocates has a statically sized capacity that must be large enough for
-the data. Under-size one and the sim fails at runtime — from a hard
-`RuntimeError` to a logged skip of the event, depending on which capacity overflowed
+the data. Under-size one and an event that exceeds it raises `CapacityOverflow`,
+which `run_batch` answers by skipping the event and listing it in `skipped/`
 (see [capacities](../concepts/capacities.md) for the canonical overflow
 reference). The `profiler/` tools scan the data and benchmark the sim to size the
 whole set and emit a **production config** YAML that `run_batch --production-config`
@@ -88,13 +88,14 @@ Defaults are readout-aware and calibrated on a reference dataset. **Re-verify
 for very different data with `compare_max_keys`** (sweep the threshold/knobs
 until `EST/ACTUAL ≈ 1.0`).
 
-!!! danger "`max_keys` overflow is a hard crash — the count tells you the fix"
+!!! danger "`max_keys` overflow skips the event — the count tells you the fix"
     If the estimate is too low, `process_event` raises at runtime:
     ```text
     track_hits overflow vol 0 plane 2: count=9,412,880 >= max_keys=9,000,000.
     Increase --max-keys or run profiler.setup_production.
     ```
-    This is a hard `RuntimeError`, **not** a silent truncate-and-continue. The
+    This is a `CapacityOverflow` (`run_batch` skips the event), **not** a silent
+    truncate-and-continue. The
     reported `count` is the *true* cell count, so it tells you exactly how high
     to set `max_keys`. The sim refuses to ship a truncated result. See
     [capacities → `max_keys`](../concepts/capacities.md#max_keys-track-hits-box-cell-budget).
@@ -180,7 +181,7 @@ total_pad: 450000
 response_chunk: 28125
 hits_chunk: 28125
 max_keys: 9000000
-maxg: 110000          # group-bucket capacity (p99.95; rare overflow → event logged and skipped)
+maxg: 110000          # group-bucket capacity (p99.95; rare overflow → event skipped)
 maxg_medium: 50000    # tiered routing: medium-tier maxg
 inter_thresh: 1.0     # in-JIT box cell threshold   (ENC wire / e/µs pixel)
 threshold_adc: 2.0    # sparse sensor output cutoff (ADC wire / e/µs pixel)
@@ -200,18 +201,20 @@ cut (and thus a different `max_keys` budget) on wire vs pixel. See
 
 ## Overflow summary
 
-In `run_batch` every one of these `RuntimeError`s (load-time `total_pad`, and `maxg`,
-`max_keys`, `max_buckets` in `process_event`) is caught: the event is written to the
-overflow CSV and skipped, and the run continues. Nothing reprocesses it; to recover
+In `run_batch` each of these overflows (load-time `total_pad`, and `maxg`,
+`max_keys`, `max_buckets` in `process_event`) raises `CapacityOverflow`: the event
+is skipped, listed in the `skipped` group of every output file, and the run
+continues. Nothing reprocesses it; to recover
 it, re-run the affected files or tasks with larger capacities (dprod:
 `dprod tasks <stage> --missing`, then `dprod reset-stage <stage> --tasks ...`).
+Any other error fails the run.
 
 | Capacity | Overflow path |
 |---|---|
-| `total_pad` | **crash** — `RuntimeError` at load |
-| `maxg` | **log & skip** — sized at p99.95, so only a rare tail is skipped |
-| `max_keys` | **crash** — hard `RuntimeError` (reported count is correct → tells you the fix) |
-| `max_buckets` | **crash** — bucketed wire mode only |
+| `total_pad` | **skip** — `CapacityOverflow` at load |
+| `maxg` | **skip** — sized at p99.95, so only a rare tail is skipped |
+| `max_keys` | **skip** — `CapacityOverflow` (reported count is correct → tells you the fix) |
+| `max_buckets` | **skip** — bucketed wire mode only |
 | `response_chunk` / `hits_chunk` | **crash at construction** — must divide `total_pad` |
 
 [Capacities & overflow](../concepts/capacities.md) is the canonical reference

@@ -9,6 +9,7 @@ from production.load import (group_tracks, load_event_steps, load_hits, load_ste
                              load_step_deposit)
 from production.save import (encode_hits, group_runs, save_event_hits,
                              save_event_step_deposit, select_hits)
+from tools.errors import CapacityOverflow
 from tools.loader import StepFile, build_deposit_data, compute_group_ids
 
 RANGES = (((-20., 0.), (-20., 20.), (-20., 20.)), ((0., 20.), (-20., 20.), (-20., 20.)))
@@ -61,6 +62,25 @@ def test_boundary_side(side):
     dep = build_deposit_data(pos, np.ones(len(x)), np.ones(len(x)), SIM_CFG)
     assert dep.volumes[0 if side < 0 else 1].n_actual == len(x)
 
+
+
+def test_total_pad_overflow():
+    # 17 deposits in volume 0 > total_pad 16
+    x = np.linspace(-19.0, -1.0, 17)
+    pos = np.stack([x, x * 0, x * 0], 1)
+    with pytest.raises(CapacityOverflow) as e:
+        build_deposit_data(pos, np.ones(17), np.ones(17), SIM_CFG)
+    assert e.value.reason == 'total_pad_overflow' and 'total_pad (16)' in str(e.value)
+
+
+def test_capacity_overflow_type():
+    import pickle
+    e = CapacityOverflow('maxg_overflow', 'msg')
+    assert isinstance(e, RuntimeError) and str(e) == 'msg'
+    e2 = pickle.loads(pickle.dumps(e))
+    assert (e2.reason, str(e2)) == ('maxg_overflow', 'msg')
+    with pytest.raises(ValueError):
+        CapacityOverflow('runtime_error', 'msg')
 
 def test_groups_are_runs_per_volume():
     # a track that leaves the volume and comes back: in the volume's own rows

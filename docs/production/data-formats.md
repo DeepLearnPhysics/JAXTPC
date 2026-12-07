@@ -32,7 +32,7 @@ subgroups. Wire planes are labelled `U`/`V`/`Y`; pixel volumes have a single
 
 !!! info "Entries and event identity"
     `NNNNNN` is only the entry's position in the file (0-based, input order; an
-    event skipped for exceeding a limit leaves a gap). **What** the event is lives
+    event skipped for exceeding a capacity leaves a gap, listed in `skipped/`). **What** the event is lives
     in the entry's attributes, the same in the sensor, hits and step_deposit files:
 
     | attribute | meaning |
@@ -45,6 +45,21 @@ subgroups. Wire planes are labelled `U`/`V`/`Y`; pixel volumes have a single
 
     See `production/entries.py`. The step event of an entry is entry
     `source_event_idx` of step file `source_files[source_index]`.
+
+!!! info "Skipped events: `/skipped`"
+    `run_batch` skips an event only when it raises `CapacityOverflow` (it
+    exceeds `total_pad`, `maxg`, `max_keys` or `max_buckets`); any other error
+    fails the run. Every file has a `skipped` group, the same rows in the
+    sensor, hits and step_deposit files, zero-length when nothing was skipped.
+    Its datasets have one row per skipped event, in ascending `entry`:
+
+    | dataset | dtype | meaning |
+    |---|---|---|
+    | `entry` | int64 | the entry number left absent |
+    | `event_id` | int64 | the `event_id` the entry would have carried |
+    | `job_id`, `job_event` | int64 | from `/dprod/events`; -1 for inputs without it |
+    | `reason` | str (UTF-8) | `total_pad_overflow`, `maxg_overflow`, `max_keys_overflow` or `max_buckets_overflow` |
+    | `detail` | str (UTF-8) | the error message, at most 500 characters |
 
 !!! info "Each file carries the same `/config` group"
     `config` has the same settings in every file, plus `role` (`sensor`, `hits`

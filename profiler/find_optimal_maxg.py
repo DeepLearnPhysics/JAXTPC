@@ -5,7 +5,7 @@ the group-as-bucket track-hits path, WITHOUT the simulation.
 Two parameters, two axes (orthogonal):
   MAXG       = max group count per (event, volume).  Readout-INDEPENDENT
                (groups come from deposits/tracks).  Set at p99.95; the sim
-               raises maxg_overflow for rarer events -> logged and skipped.
+               raises maxg_overflow for rarer events -> run_batch skips them.
   box dims   = per-group local footprint + kernel.  Readout-SPECIFIC:
                pixel -> (BPY, BPZ, BT) from (py, pz, tick) extents + 3x3x69 kernel
                wire  -> (BW, BT)       from (wire, tick) extents + (2Kw+1)x(2Kt+1)
