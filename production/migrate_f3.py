@@ -1,23 +1,37 @@
 """
-Rewrite format-3 production files into the position-ordered layout (format 4),
-the transform the new writers apply, without re-simulating.
+Migration tool: rewrite a format-3 production (edep-sim step/mctruth format 3,
+JAXTPC format 3, the pysupera label made from them) into format 4, without
+re-simulating. This is the only code that reads format 3.
 
-    python3 -m production.migrate_f3 edepsim STEP_IN MCTRUTH_IN STEP_OUT MCTRUTH_OUT
-    python3 -m production.migrate_f3 jaxtpc  ROLE_DIR_IN OUT_DIR MCTRUTH_NEW... [--label IN OUT]
+    python3 -m production.migrate_f3 DATA_IN TASK DATA_OUT [--readouts wire pixel] [--n N]
 
-edep-sim (stage 1): step rows go to position order (``step_order``, the C++
-writer's StepOrder), ``track_id`` and ``p`` move to mctruth ``steps/``, which
-gains ``step_row`` (the step-file row of each Geant4-ordered step). mctruth is
-otherwise copied unchanged.
+DATA_IN / DATA_OUT are dprod campaign ``data/`` directories; TASK a task token
+(``j000000-000004``). The task's edep-sim jobs, its JAXTPC directories and its
+pysupera label files are written under DATA_OUT in the same layout; the sensor
+files, which do not change, are hard-linked (copied across filesystems).
+``--n`` keeps only the first N entries (test subsets).
 
-JAXTPC (stage 2): step_deposit rows follow the new step file, with explicit
-volume groups (``save.step_deposit_order``); hits are numbered per plane
-(``save.plane_local_hits``); corr is written; sensor is unchanged. The
-pysupera label's per-group arrays are permuted to the new group numbering.
+Format 3, what this reads:
 
-Everything here calls the writers' own functions, so a migrated file and a
-re-simulated one are the same by construction (checked in production by
-comparing them on one task).
+* edep-sim step file: rows track by track, with ``track_id`` and ``p``;
+  mctruth ``steps/`` in the same row order; schema ``format_version`` 3.
+* step_deposit: rows in step-file order, ``group_runs`` (group g is run g-1 of
+  consecutive rows, groups numbered in track order).
+* hits: volume-level ``group_ids`` per plane (shared by the planes and with
+  step_deposit), blocks sorted by group id.
+
+What it writes, with the format-4 writers' own functions (so a migrated file
+and a re-simulated one are the same; see the format-4 PR for the check):
+
+* edep-sim: step rows in position order (``step_order``, the C++ writer's
+  StepOrder), without ``track_id`` / ``p``; mctruth unchanged plus
+  ``steps/track_id``, ``steps/p``, ``steps/step_row``; ``format_version`` 4.
+* JAXTPC: step_deposit rows in the new step-file order with explicit groups
+  (``save.step_deposit_order``), hits numbered per plane
+  (``save.plane_local_hits``), the corr file; sensor unchanged.
+* pysupera label: the per-group arrays (``volume_V/*``) permuted to the new
+  group numbering; everything else copied. Its ``inputs/`` still names the
+  format-3 files it was made from.
 """
 
 import argparse
@@ -30,30 +44,15 @@ import numpy as np
 
 from production import save
 from production.entries import FORMAT_VERSION, entry_keys
+from tools.loader import step_order
 
-GRID_MM = 0.01          # the mctruth cell grid (edep-sim kGrid)
+EDEPSIM_FORMAT_VERSION = 4
 STEP_ORDER_ATTR = ("position: Morton code of the 0.01 mm cell of the float32 position "
                    "(offset 2^20 cells, 21 bits per axis, x lowest), then x, y, z, t, de; "
                    "mctruth steps/step_row maps Geant4 order to it")
 
 
 # ----------------------------------------------------------------------------- stage 1
-
-def step_order(positions, t, de):
-    """The step-file order (indices into Geant4-ordered rows) of the C++
-    writer: Morton code of the 0.01 mm cell of the float32 position (offset
-    2^20, clamped to 21 bits per axis, x in the lowest bit), then x, y, z, t,
-    de, then the Geant4 row."""
-    pos = np.asarray(positions, np.float32)
-    n = len(pos)
-    code = np.zeros(n, dtype=np.uint64)
-    for k in range(3):
-        c = np.floor(pos[:, k].astype(np.float64) / GRID_MM) + 1048576.0
-        c = np.clip(c, 0.0, 2097151.0).astype(np.uint64)
-        code |= save._spread3(c) << np.uint64(k)
-    return np.lexsort((np.arange(n), np.asarray(de, np.float32), np.asarray(t, np.float32),
-                       pos[:, 2], pos[:, 1], pos[:, 0], code))
-
 
 def _filter_kwargs(d):
     """create_dataset kwargs reproducing dataset d's chunks and first filter."""
@@ -87,8 +86,9 @@ def migrate_edepsim(step_in, truth_in, step_out, truth_out, n_entries=None):
     (the first ``n_entries`` entries only, for a test subset)."""
     with h5py.File(step_in, 'r') as si, h5py.File(truth_in, 'r') as ti, \
             h5py.File(step_out, 'w') as so, h5py.File(truth_out, 'w') as to:
-        if 'step_order' in si['schema'].attrs:
-            raise ValueError(f'{step_in} is already position-ordered')
+        version = si['schema'].attrs.get('format_version')
+        if version is None or int(version) != 3:
+            raise ValueError(f'{step_in}: format_version {version}, not a format-3 step file')
         _copy_attrs(si, so)
         _copy_attrs(ti, to)
         for k in ti:
@@ -98,6 +98,8 @@ def migrate_edepsim(step_in, truth_in, step_out, truth_out, n_entries=None):
             if not k.startswith('entry_'):
                 si.copy(si[k], so, k)
         so['schema'].attrs['step_order'] = STEP_ORDER_ATTR
+        for f in (so, to):
+            f['schema'].attrs['format_version'] = EDEPSIM_FORMAT_VERSION
         if n_entries is not None:
             _truncate_events(so, n_entries)
             _truncate_events(to, n_entries)
@@ -266,15 +268,80 @@ def copy_subset(src_path, dst_path, n_entries):
             si.copy(si[k], so, k)
 
 
+def migrate_task(data_in, task, data_out, readouts=('wire', 'pixel'), n_entries=None):
+    """Migrate one task of a dprod campaign (see the module docstring).
+    Returns {step: seconds} timings."""
+    import re
+    import shutil
+    import time
+    j = os.path.join
+    a, b = (int(x) for x in re.fullmatch(r'j(\d{6})-(\d{6})', task).groups())
+    jobs = range(a, b + 1)
+    bucket = lambda path: os.path.basename(os.path.dirname(path))
+    t = {}
+    edep = {}
+    for job in jobs:
+        name = f'edepsim_j{job:06d}-{job:06d}'
+        src = glob_one(j(data_in, 'edepsim', '*', f'{name}_step.h5'))
+        dst = j(data_out, 'edepsim', bucket(src))
+        os.makedirs(dst, exist_ok=True)
+        t0 = time.time()
+        migrate_edepsim(src, src[:-len('_step.h5')] + '_mctruth.h5',
+                        j(dst, f'{name}_step.h5'), j(dst, f'{name}_mctruth.h5'), n_entries)
+        t[f'edepsim_j{job}'] = time.time() - t0
+        edep[job] = step_rows(j(dst, f'{name}_mctruth.h5'))
+    row_of = lambda job, ev: edep[job][f'entry_{ev:06d}']
+    for ro in readouts:
+        tdir = glob_one(j(data_in, f'jaxtpc_{ro}', '*', f'jaxtpc_{ro}_{task}'))
+        odir = j(data_out, f'jaxtpc_{ro}', bucket(tdir), os.path.basename(tdir))
+        pin = {r: glob_one(j(tdir, r, '*.h5')) for r in ('sensor', 'hits', 'step_deposit')}
+        pout = {r: j(odir, r, os.path.basename(pin[r])) for r in pin}
+        pout['corr'] = j(odir, 'corr', os.path.basename(pin['hits']).replace(
+            f'_hits_', '_corr_', 1))
+        for p in pout.values():
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+        t0 = time.time()
+        rl = migrate_jaxtpc(pin, pout, row_of, n_entries)
+        t[f'jaxtpc_{ro}'] = time.time() - t0
+        if n_entries is None:
+            try:
+                os.link(pin['sensor'], pout['sensor'])
+            except OSError:
+                shutil.copyfile(pin['sensor'], pout['sensor'])
+        else:
+            copy_subset(pin['sensor'], pout['sensor'], n_entries)
+        with h5py.File(pin['step_deposit'], 'r') as f:
+            ids = {(int(f[k].attrs['job_id']), int(f[k].attrs['job_event'])): k for k in rl}
+        sdir = glob_one(j(data_in, f'supera_{ro}', '*', f'supera_{ro}_{task}'))
+        lin = glob_one(j(sdir, '*.h5'))
+        lout = j(data_out, f'supera_{ro}', bucket(sdir), os.path.basename(sdir),
+                 os.path.basename(lin))
+        os.makedirs(os.path.dirname(lout), exist_ok=True)
+        t0 = time.time()
+        migrate_label(lin, lout, lambda jb, ev: rl[ids[(jb, ev)]], n_entries)
+        t[f'label_{ro}'] = time.time() - t0
+    return t
+
+
+def glob_one(pattern):
+    import glob
+    p = glob.glob(pattern)
+    if len(p) != 1:
+        raise FileNotFoundError(f'{pattern}: {len(p)} files, expected one')
+    return p[0]
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
-    sub = ap.add_subparsers(dest='what', required=True)
-    a = sub.add_parser('edepsim')
-    a.add_argument('step_in'); a.add_argument('truth_in')
-    a.add_argument('step_out'); a.add_argument('truth_out')
-    args = ap.parse_args(argv)
-    if args.what == 'edepsim':
-        migrate_edepsim(args.step_in, args.truth_in, args.step_out, args.truth_out)
+    import json
+    ap = argparse.ArgumentParser(description='Migrate one format-3 task to format 4.')
+    ap.add_argument('data_in')
+    ap.add_argument('task')
+    ap.add_argument('data_out')
+    ap.add_argument('--readouts', nargs='+', default=['wire', 'pixel'])
+    ap.add_argument('--n', type=int, default=None, help='first N entries only (tests)')
+    a = ap.parse_args(argv)
+    t = migrate_task(a.data_in, a.task, a.data_out, a.readouts, a.n)
+    print(json.dumps({k: round(v, 1) for k, v in t.items()}))
 
 
 if __name__ == '__main__':
