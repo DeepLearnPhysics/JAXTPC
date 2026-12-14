@@ -23,7 +23,7 @@ jaxtpc-batch \
 
 Then verify:
 
-- the three output files exist under `/tmp/smoke/{sensor,hits,step_deposit}/`,
+- the four output files exist under `/tmp/smoke/{sensor,hits,step_deposit,corr}/`,
 - `logs/summary_smoke.txt` reports `events_processed=5 events_skipped=0`,
 - the `skipped` group of each output file is empty.
 

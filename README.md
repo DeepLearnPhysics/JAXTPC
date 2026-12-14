@@ -31,10 +31,11 @@ JAXTPC/
 │   ├── utils.py                  # SCE map HDF5 I/O
 │   └── responses/                # Pre-computed wire response kernels (U/V/Y NPZ)
 ├── production/                   # Batch production pipeline
-│   ├── run_batch.py              # Step files → sensor, hits, step_deposit (threaded save)
-│   ├── save.py                   # HDF5 writers (config, sensor, hits, step_deposit)
+│   ├── run_batch.py              # Step files → sensor, hits, step_deposit, corr (threaded save)
+│   ├── save.py                   # HDF5 writers (config, sensor, hits, step_deposit, corr)
 │   ├── load.py                   # HDF5 readers + minimal viz config builder
 │   ├── entries.py                # Entry naming + event identity attributes
+│   ├── migrate_f3.py             # One-off tool: rewrite format-3 production files as format 4
 │   └── README.md                 # Pipeline overview
 ├── profiler/                     # Production parameter optimization
 │   ├── setup_production.py       # Auto-tune total_pad, chunks, max_keys
@@ -196,15 +197,19 @@ All volumes are processed by a single `lax.scan` (or `vmap`) body compiled once.
 
 ## Input Data Format
 
-edep-sim step files (`tools/loader.py:StepFile`): a `schema` group with
-`role = 'step'` and one `entry_NNNNNN` group per event, rows track by track:
+edep-sim step files, HDF5 `format_version` 4 (`tools/loader.py:StepFile`): a
+`schema` group with `role = 'step'` and one `entry_NNNNNN` group per event, rows
+in position order (`tools/loader.py:step_order`), with no particle identity:
 - `positions`: (N, 3) float32 — x, y, z in mm
 - `t`: (N,) — time in ns
 - `de`: (N,) — energy deposits in MeV
 - `dx`: (N,) — step length in mm
 - `theta`, `phi`: (N,) — step direction angles
-- `p`: (N,) — momentum
-- `track_id`: (N,) — Geant4 track IDs
+
+The job's mctruth file beside it (`X_step.h5` → `X_mctruth.h5`) holds, per step
+in Geant4 order (`steps/`), `track_id` (Geant4 track = particle row), `p`
+(momentum) and `step_row` (the step's row in the step file). `StepFile.read`
+returns the steps in Geant4 order with these columns; the grouping needs it.
 
 ## Output
 

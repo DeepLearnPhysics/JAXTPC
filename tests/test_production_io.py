@@ -15,6 +15,7 @@ from production.save import (
     encode_hits, plane_pedestals, save_event_sensor, write_config3,
 )
 from production.load import load_event_sensor, build_viz_config
+from production.entries import FORMAT_VERSION
 
 Recomb = namedtuple('Recomb', ['alpha', 'beta', 'field_strength_Vcm'])
 
@@ -134,7 +135,7 @@ def test_config_and_viz_config(tmp_path):
     _write(p, cfg, params, {})
     with h5py.File(p, 'r') as f:
         c = f['config']
-        assert c.attrs['format_version'] == 3 and c.attrs['role'] == 'sensor'
+        assert c.attrs['format_version'] == FORMAT_VERSION == 4 and c.attrs['role'] == 'sensor'
         assert [s.decode() for s in c['source_files'][()]] == ['/in/a.h5']
         np.testing.assert_array_equal(c['volume_ranges'][1],
                                       [[0, 200], [-200, 200], [-200, 200]])

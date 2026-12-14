@@ -39,7 +39,7 @@ let deEmphAmt = 0.75;
 // Labels (per-track metadata: track/pdg/ancestor/interaction)
 // The JAXTPC files carry no per-track labels (pysupera writes them), so the
 // label color modes and the LABEL UI are hidden; correspondence highlighting
-// works from the groups of step_deposit and hits.
+// works from the volume groups of step_deposit and of hits (through corr).
 const hasLabl = false;
 
 // Optical
@@ -79,8 +79,8 @@ let _3dTrkWt=null,_3dAncWt=null,_3dIntWt=null,_3dPdgWt=null;
 let sensorNorms = {};
 
 let volumes = []; // [ {pos,de,gids,n,planes:{U:{corrPK,...},...}, tids?,pdg?,ancTids?,intIds?}, ... ]
-                  // gids comes from hits/deposit_to_group; tids/pdg/ancTids/intIds
-                  // are populated only when labl/ is present.
+                  // gids: step_deposit's group of each step; tids: its track id
+                  // (mctruth); pdg/ancTids/intIds are not in the JAXTPC files.
 let volRanges = null; // [ [[xmin,xmax],[ymin,ymax],[zmin,zmax]], ... ] in mm
 
 let renderer, scene, camera, controls;
@@ -1433,7 +1433,7 @@ function highlightFromGroup(gid, volIdx){
     const nSeg=segs?segs.length:0;
     let avgDE=0;
     if(segs&&vd){for(const si2 of segs) avgDE+=vd.de[si2]; avgDE/=nSeg;}
-    // Format 3: electrons of the group after recombination (step_deposit)
+    // Electrons of the group after recombination (step_deposit)
     let qStr='';
     if(segs&&vd&&vd.charge){let q=0; for(const si2 of segs) q+=vd.charge[si2]; qStr=` \u00B7 Q ${q.toExponential(2)} e\u207B`;}
     const trackId=(segs&&vd&&vd.tids)?vd.tids[si0]:'?';

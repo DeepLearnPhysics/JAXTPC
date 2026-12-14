@@ -36,7 +36,8 @@ when any of these change:
 
 The input is the edep-sim step file read by `tools/loader.py:StepFile` (one
 `entry_NNNNNN` group per event: `positions` and `dx` in mm, `de` in MeV, `t` in
-ns, `theta`, `phi`, `p`, `track_id`), the same file `run_batch` reads. Positions
+ns, `theta`, `phi`; `p` and `track_id` from the mctruth file beside it), the same
+files `run_batch` reads. Positions
 must be in the detector YAML's frame: deposits outside every volume are dropped
 without a message.
 

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """JAXTPC Viewer — local file server with HTTP Range support.
 
-Serves one run_batch output (sensor, hits and step_deposit files named
+Serves one run_batch output (sensor, hits, step_deposit and corr files named
 {dataset}_{role}_{name}.h5, flat or in role subdirectories) + the viewer
 frontend. The steps are in the edep-sim step files the run read: those named in
-step_deposit's config/source_files, or --step (in the same order). An optional
+step_deposit's config/source_files, or --step (in the same order); their track
+ids in the mctruth file beside each step file (X_step.h5 -> X_mctruth.h5). An optional
 GOOP optical file ({dataset}_sensor_optical_{name}.h5) is served as 'optical'.
 
 Usage:
@@ -25,7 +26,7 @@ from glob import glob
 
 import h5py
 
-ROLES = ('sensor', 'hits', 'step_deposit')
+ROLES = ('sensor', 'hits', 'step_deposit', 'corr')
 # Longest first, so sensor_optical is not read as sensor.
 _ANY_ROLE = '|'.join(sorted(ROLES + ('sensor_optical',), key=len, reverse=True))
 
@@ -53,22 +54,32 @@ def discover_runs(prod_dir):
     return runs
 
 
+def mctruth_path(step_path):
+    """The mctruth file beside an edep-sim step file (X_step.h5 -> X_mctruth.h5)."""
+    if not step_path.endswith('_step.h5'):
+        sys.exit(f"Error: {step_path} is not an edep-sim step file name (*_step.h5)")
+    return step_path[:-len('_step.h5')] + '_mctruth.h5'
+
+
 def select_run(prod_dir, dataset=None, step_paths=None):
     """The files of one run: {role: path} plus 'steps' (the step files)."""
     runs = {k: v for k, v in discover_runs(prod_dir).items()
             if (dataset is None or k[0] == dataset) and all(r in v for r in ROLES)}
     if len(runs) != 1:
         found = ', '.join(f'{d} {n}' for d, n in sorted(runs)) or 'none'
-        sys.exit(f"Error: need exactly one run with sensor, hits and step_deposit "
-                 f"files in {prod_dir} (found: {found}); use --dataset")
+        sys.exit(f"Error: need exactly one run with sensor, hits, step_deposit and "
+                 f"corr files in {prod_dir} (found: {found}); use --dataset")
     (ds, name), info = next(iter(runs.items()))
     if step_paths is None:
         with h5py.File(info['step_deposit'], 'r') as f:
             step_paths = [s.decode() for s in f['config/source_files'][()]]
-    missing = [p for p in step_paths if not os.path.isfile(p)]
+    truth_paths = [mctruth_path(p) for p in step_paths]
+    missing = [p for p in step_paths + truth_paths if not os.path.isfile(p)]
     if missing:
-        sys.exit(f"Error: step files not found: {missing}; pass them with --step")
+        sys.exit(f"Error: step / mctruth files not found: {missing}; pass the step "
+                 f"files with --step (each with its X_mctruth.h5 beside it)")
     info['steps'] = [os.path.abspath(p) for p in step_paths]
+    info['mctruth'] = [os.path.abspath(p) for p in truth_paths]
     return f'{ds} {name}', info
 
 
@@ -86,8 +97,8 @@ def build_manifest(prod_dir, info):
         return rel
 
     for role, path in info.items():
-        if role == 'steps':
-            manifest['steps'] = [url(f'step{i}', p) for i, p in enumerate(path)]
+        if role in ('steps', 'mctruth'):
+            manifest[role] = [url(f'{role}{i}', p) for i, p in enumerate(path)]
         else:
             manifest['optical' if role == 'sensor_optical' else role] = url(role, path)
     return manifest, files

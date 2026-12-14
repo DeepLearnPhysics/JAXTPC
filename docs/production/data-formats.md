@@ -3,28 +3,41 @@
 The batch pipeline (`production/run_batch.py`) reads edep-sim **step files** and
 writes structured HDF5 that is the interface for downstream labelling and ML
 training. This page is the reference for the on-disk schema, the encodings and
-the compression codecs (`config.attrs['format_version'] == 3`).
+the compression codecs (`config.attrs['format_version'] == 4`).
+
+Format 4 keeps the correspondence out of the files a model reads: no row order,
+id or column in the step, step_deposit, hits or sensor files says which particle
+made a point, and no id is shared between planes or between hits and steps. The
+links are in the truth files only (mctruth, corr, the pysupera label). Every
+order and id in a model-read file is a function of what that file shows: step
+rows are in position order, step_deposit groups are numbered by their first row,
+hits blocks by their reference cell.
 
 ## Files
 
-Per job, edep-sim writes a **step** file (the Geant4 steps) and an **mctruth**
-file (particles, labels' inputs). JAXTPC reads the step file(s) and writes, for
-the events of all its inputs in input order (`--merge-output NAME`):
+Per job, edep-sim (HDF5 `format_version` 4) writes a **step** file (the Geant4
+steps, what a model may read) and an **mctruth** file (the truth). JAXTPC reads
+the step file(s), with the track ids from the mctruth file beside each
+(`X_step.h5` → `X_mctruth.h5`), and writes, for the events of all its inputs in
+input order (`--merge-output NAME`):
 
 ```text
 {outdir}/sensor/{dataset}_sensor_{NAME}.h5
 {outdir}/hits/{dataset}_hits_{NAME}.h5
 {outdir}/step_deposit/{dataset}_step_deposit_{NAME}.h5
+{outdir}/corr/{dataset}_corr_{NAME}.h5
 ```
 
-| File | Contents |
-|---|---|
-| **step** (input, edep-sim) | per event the steps, flat, track by track: `positions` (float32 mm), `t`, `de`, `dx`, `theta`, `phi`, `p`, `track_id` |
-| **sensor** | sparse thresholded readout after the full detector simulation, delta-encoded |
-| **hits** | per plane, the cells of each step group and the group's charge there |
-| **step_deposit** | per volume, the step rows inside it, their charge and photons, the groups and the readout-window bits |
+| File | Read by a model? | Contents |
+|---|---|---|
+| **step** (input, edep-sim) | yes | per event the steps, flat, in position order: `positions` (float32 mm), `t`, `de`, `dx`, `theta`, `phi` |
+| **mctruth** (input, edep-sim) | no (truth) | particles, primaries, vertices, trajectory points; per step in Geant4 order `steps/track_id`, `steps/p`, `steps/step_row` (its step-file row) and the rest of the step truth |
+| **sensor** | yes | sparse thresholded readout after the full detector simulation, delta-encoded |
+| **hits** | yes | per plane, the cells of each step group and the group's charge there; groups numbered per plane |
+| **step_deposit** | yes | per volume, the step rows inside it, their charge and photons, their group and the readout-window bits |
+| **corr** | no (truth) | per plane, the volume group of each hits group |
 
-Labels are written by pysupera from mctruth, step, step_deposit and hits.
+Labels are written by pysupera from mctruth, step, step_deposit, hits and corr.
 
 Every event is an `entry_{NNNNNN}` group, split by volume into `volume_{v}`
 subgroups. Wire planes are labelled `U`/`V`/`Y`; pixel volumes have a single
@@ -33,7 +46,7 @@ subgroups. Wire planes are labelled `U`/`V`/`Y`; pixel volumes have a single
 !!! info "Entries and event identity"
     `NNNNNN` is only the entry's position in the file (0-based, input order; an
     event skipped for exceeding a capacity leaves a gap, listed in `skipped/`). **What** the event is lives
-    in the entry's attributes, the same in the sensor, hits and step_deposit files:
+    in the entry's attributes, the same in the sensor, hits, step_deposit and corr files:
 
     | attribute | meaning |
     |---|---|
@@ -50,7 +63,7 @@ subgroups. Wire planes are labelled `U`/`V`/`Y`; pixel volumes have a single
     `run_batch` skips an event only when it raises `CapacityOverflow` (it
     exceeds `total_pad`, `maxg`, `max_keys` or `max_buckets`); any other error
     fails the run. Every file has a `skipped` group, the same rows in the
-    sensor, hits and step_deposit files, zero-length when nothing was skipped.
+    sensor, hits, step_deposit and corr files, zero-length when nothing was skipped.
     Its datasets have one row per skipped event, in ascending `entry`:
 
     | dataset | dtype | meaning |
@@ -62,8 +75,8 @@ subgroups. Wire planes are labelled `U`/`V`/`Y`; pixel volumes have a single
     | `detail` | str (UTF-8) | the error message, at most 500 characters |
 
 !!! info "Each file carries the same `/config` group"
-    `config` has the same settings in every file, plus `role` (`sensor`, `hits`
-    or `step_deposit`): `format_version`, `dataset_name`, `n_events`,
+    `config` has the same settings in every file, plus `role` (`sensor`, `hits`,
+    `step_deposit` or `corr`): `format_version`, `dataset_name`, `n_events`,
     `source_files`, the readout window (`num_time_steps`, `time_step_us`,
     `pre_window_us`, `post_window_us`), drift (`velocity_cm_us`, `lifetime_us`,
     `drift_direction` per volume), recombination (`recombination_model` and
@@ -81,10 +94,18 @@ subgroups. Wire planes are labelled `U`/`V`/`Y`; pixel volumes have a single
 ## Groups
 
 The simulation groups the steps per volume: up to `--group-size` consecutive
-steps of one track, a new group where two steps are more than `--gap-threshold`
-mm apart (`tools/loader.py:compute_group_ids`), numbered from 1 in each volume.
-In a volume's rows the groups are consecutive runs, stored in `step_deposit` as
-`group_runs`; `hits` uses the same ids.
+steps of one track (in Geant4 order, read through mctruth `steps/step_row`), a
+new group where two steps are more than `--gap-threshold` mm apart
+(`tools/loader.py:compute_group_ids`). The files number them per volume from 1
+by their first row in step_deposit (step-file order, i.e. position order;
+`production/save.py:step_deposit_order`), not in the simulator's track order.
+Group membership is visible in step_deposit by design (a group is a few
+consecutive steps of one particle).
+
+The hits file numbers the groups of each plane on its own (block `j` is group
+`j`); only the corr file says which volume group a block is, so a model reading
+hits cannot tell which blocks of different planes, or which steps, belong
+together.
 
 ## Noise
 
@@ -125,8 +146,8 @@ coordinates are stored as successive differences from a `*_start` attribute,
     attrs: py_start, pz_start, time_start, n_pixels
 ```
 
-Every volume/plane group carries all of its datasets and attrs, in sensor, hits
-and step_deposit alike: a plane with no cell has them zero-length (`P = 0`), with
+Every volume/plane group carries all of its datasets and attrs, in sensor, hits,
+step_deposit and corr alike: a plane with no cell has them zero-length (`P = 0`), with
 `n_pixels = 0` and every `*_start = 0`.
 
 Digitized wire `values` are raw ADC = pedestal + signal; subtract the plane's
@@ -144,17 +165,20 @@ are stored (below), so the stored entries of a cell do not sum to the sensor.
 
 ```text
 /entry_{NNNNNN}/volume_{v}/{plane}/
-    group_ids            (G,) int32   groups on this plane (1-based, as step_deposit)
-    group_sizes          (G,) uint16  entries per group; group i's are consecutive
-    group_center_<axis>  (G,) int16   reference cell of each group (its largest entry)
-    offset_<axis>        (E,) int8/int16  cell = center of its group + offset
+    group_sizes          (G,) uint16  entries per group (block); block j's are consecutive
+    group_center_<axis>  (G,) int16   reference cell of each block (its largest entry)
+    offset_<axis>        (E,) int8/int16  cell = center of its block + offset
     charge               (E,) int32   times its scale_factor attribute
                                       (hits_threshold / 16); units attribute:
                                       electron (wire), electron/us (pixel)
-    attrs: n_entries
+    attrs: n_entries, n_groups
 ```
 
-Axes are `wire`, `time` (wire) or `py`, `pz`, `time` (pixel).
+Axes are `wire`, `time` (wire) or `py`, `pz`, `time` (pixel). Block `j` is the
+plane's group `j`; the blocks are in the order of `save.block_keys`: the Morton
+code of the reference cell, then size, charge sum and largest `|charge|`; blocks
+equal in all of these (they look the same) by a random key seeded with
+(event_id, volume, plane) (`production/save.py:plane_local_hits`).
 
 **Which entries are stored** (`production/save.py:select_hits`):
 
@@ -174,19 +198,33 @@ Axes are `wire`, `time` (wire) or `py`, `pz`, `time` (pixel).
 ## Step deposit
 
 What the simulation adds to the step file, per volume. Rows are the steps
-inside the volume, in step-file order; steps outside every volume are not in
-`step_deposit`.
+inside the volume, in step-file order (rows ascending); steps outside every
+volume are not in `step_deposit`.
 
 ```text
 /entry_{NNNNNN}/volume_{v}/
     step_index  (N,) uint32   step-file row of each step, as differences (cumsum)
     charge      (N,) float32  electrons after recombination, before drift
     photons     (N,) float32  scintillation photons
-    group_runs  (R,) uint16   group g is run g-1 of consecutive rows
+    group       (N,) uint8/16/32  the step's volume group, 1..n_groups, numbered
+                              by first row (smallest type that holds it)
     in_window   (N,) uint8    bit p set when the step's charge reaches plane p
                               inside the readout window
-    attrs: n_steps
+    attrs: n_steps, n_groups
 ```
+
+## Corr (truth)
+
+The one link between hits and steps, and between planes. Not an input for a
+model; pysupera and label loaders read it.
+
+```text
+/entry_{NNNNNN}/volume_{v}/{plane}/
+    group       (G,) uint8/16/32  volume group (as in step_deposit) of hits block j
+```
+
+with the same `config` (role `corr`), `skipped` and entry attributes as the other
+files.
 
 ## Load recipes
 
@@ -196,11 +234,13 @@ inside the volume, in step-file order; steps outside every volume are not in
 from production.load import (output_paths, load_event_sensor, load_event_steps,
                              load_hits, group_tracks)
 
-paths = output_paths(outdir, dataset, name)          # {sensor, hits, step_deposit}
+paths = output_paths(outdir, dataset, name)          # {sensor, hits, step_deposit, corr}
 signals, attrs, pedestals = load_event_sensor(paths['sensor'], i, as_sparse=True)
-steps = load_event_steps(paths['step_deposit'], i)   # per volume: the step file's
-                                                     # columns + charge, photons, group, in_window
-hits = load_hits(paths['hits'], i)                   # {(volume, plane): coords, group, charge}
+steps = load_event_steps(paths['step_deposit'], i)   # per volume: the step file's columns,
+                                                     # track_id (mctruth), charge, photons,
+                                                     # group, in_window
+hits = load_hits(paths['hits'], i, paths['corr'])    # {(volume, plane): coords, plane_group,
+                                                     # group (from corr), charge}
 g2t = group_tracks(steps)                            # per volume: track of each group
 ```
 
@@ -208,6 +248,14 @@ g2t = group_tracks(steps)                            # per volume: track of each
 `source_event_idx` (the step files are `config/source_files`, or pass
 `step_files`). `load_step(step_path, j)` reads step-file event `j`,
 `load_step_deposit(path, i)` the step_deposit entry alone.
+
+## Format 3
+
+Format 3 (step files track by track with `track_id` and `p`, step_deposit
+`group_runs`, hits `group_ids` shared by the planes and with step_deposit) is no
+longer read. `python3 -m production.migrate_f3 DATA_IN TASK DATA_OUT` rewrites a
+format-3 dprod task (edep-sim, JAXTPC and pysupera files) into format 4 without
+re-simulating.
 
 ## See also
 

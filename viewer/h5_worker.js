@@ -1,10 +1,12 @@
 import h5wasm from 'https://cdn.jsdelivr.net/npm/h5wasm@0.10.1/dist/esm/hdf5_hl.js';
 import { install_plugins } from 'https://cdn.jsdelivr.net/npm/h5wasm-plugins@0.3.0/index.mjs';
 
-let mod, hitsF, sensorF, depoF, optF, maxTime, nEvents, nVolumes, nPlanes;
+let mod, hitsF, sensorF, depoF, corrF, optF, maxTime, nEvents, nVolumes, nPlanes;
 // The edep-sim step files of the run, in source_index order; an entry's steps
 // are entry source_event_idx of stepFs[source_index], selected by step_deposit.
-let stepFs = [];
+// Their track ids (truth) are in the mctruth files truthFs, per step in Geant4
+// order with steps/step_row, the step's row in the step file.
+let stepFs = [], truthFs = [];
 let hasOptical = false;
 let isPixel = false;     // pixel vs wire readout
 let numPy = 0, numPz = 0; // pixel grid dimensions (config pixel_shape)
@@ -26,13 +28,16 @@ function entryKey(idx) {
   return 'entry_' + String(idx).padStart(6, '0');
 }
 
-// Per-entry cells of one hits plane, flattened: group id, charge and the
+// Per-entry cells of one hits plane, flattened: volume group id, charge and the
 // coordinates in `coords` (e.g. ['wire', 'time']): cell = group_center_<c> of
-// its group + offset_<c>; charge = integer charge times its scale_factor.
-function decodeHitsPlane(g, coords) {
-  const grpIds = new Int32Array(g.get('group_ids').value);
+// its block + offset_<c>; charge = integer charge times its scale_factor. The
+// hits file numbers its blocks per plane; `corrPlane` (the corr file's plane)
+// gives each block's volume group, as in step_deposit.
+function decodeHitsPlane(g, corrPlane, coords) {
+  const grpIds = Int32Array.from(corrPlane.get('group').value);
   const grpSz = new Uint16Array(g.get('group_sizes').value);
-  const nG = grpIds.length;
+  const nG = grpSz.length;
+  if (grpIds.length !== nG) throw new Error('corr and hits disagree on a plane\'s groups');
   let nEnt = 0; for (let i = 0; i < nG; i++) nEnt += grpSz[i];
   const centers = coords.map(c => new Int16Array(g.get('group_center_' + c).value));
   const offsets = coords.map(c => g.get('offset_' + c).value);
@@ -106,7 +111,7 @@ function aggregateDisplay(pk, ch, mod2) {
 }
 
 // One volume's steps, gathered from the edep-sim step columns by step_deposit's
-// step_index; groups from its group_runs (1-based, as in hits).
+// step_index; groups from its group column (1-based, as in corr).
 function volumeFromStepDeposit(vg, step) {
   const di = new Uint32Array(vg.get('step_index').value);
   const n = di.length;
@@ -120,10 +125,7 @@ function volumeFromStepDeposit(vg, step) {
     de[i] = step.de[si]; tids[i] = step.tid[si]; t0[i] = step.t[si] / 1000;  // ns -> us
     charge[i] = q[i];
   }
-  const runs = new Uint16Array(vg.get('group_runs').value);
-  const gids = new Int32Array(n);
-  let r0 = 0;
-  for (let g = 0; g < runs.length; g++) { gids.fill(g + 1, r0, r0 + runs[g]); r0 += runs[g]; }
+  const gids = Int32Array.from(vg.get('group').value);
   return { n, pos, de, tids, t0, charge, gids };
 }
 
@@ -133,9 +135,16 @@ function decodeEvent(idx) {
   const cEvt = hitsF.get(key);
   const srcIdx = readAttr(sEvt, 'source_event_idx');
   const nVol = readAttr(sEvt, 'n_volumes');
-  const e = stepFs[readAttr(sEvt, 'source_index')].get(entryKey(srcIdx));
+  const srcFile = readAttr(sEvt, 'source_index');
+  const e = stepFs[srcFile].get(entryKey(srcIdx));
+  // track id of each step-file row, from mctruth (Geant4 order + step_row)
+  const ms = truthFs[srcFile].get(entryKey(srcIdx) + '/steps');
+  const g4Tid = ms.get('track_id').value, stepRow = ms.get('step_row').value;
+  const tid = new Int32Array(g4Tid.length);
+  for (let i = 0; i < g4Tid.length; i++) tid[stepRow[i]] = g4Tid[i];
   const step = { pos: e.get('positions').value, de: e.get('de').value,
-                 t: e.get('t').value, tid: e.get('track_id').value };
+                 t: e.get('t').value, tid };
+  const corrEvt = corrF.get(key);
 
   const volumes = [];
   for (let v = 0; v < nVol; v++) {
@@ -158,7 +167,7 @@ function decodeEvent(idx) {
       // Pixel mode: decode (py, pz, time) cells → 3 projected planes
       const g = iVol.get('Pixel');
       if (g) {
-        const h = decodeHitsPlane(g, ['py', 'pz', 'time']);
+        const h = decodeHitsPlane(g, corrEvt.get(vKey + '/Pixel'), ['py', 'pz', 'time']);
         const [allPy, allPz, allT] = h.coords;
         const allGid = h.gid, allCh = h.ch, nEnt = h.n;
 
@@ -189,7 +198,7 @@ function decodeEvent(idx) {
         const pl = WIRE_LABELS[p];
         const g = iVol.get(pl);
         if (!g) continue;
-        const h = decodeHitsPlane(g, ['wire', 'time']);
+        const h = decodeHitsPlane(g, corrEvt.get(vKey + '/' + pl), ['wire', 'time']);
         const [hw, ht] = h.coords;
         const nEnt = h.n, gid = h.gid, ch = h.ch;
         const pk = new Int32Array(nEnt);
@@ -200,7 +209,7 @@ function decodeEvent(idx) {
       }
     }
 
-    // tids: the step file's track_id (mctruth particle row); no pdg, ancestor
+    // tids: the step's track_id (mctruth particle row); no pdg, ancestor
     // or interaction labels in these files.
     volumes.push({ pos, de: vol.de, charge: vol.charge, tids: vol.tids, gids: vol.gids,
                    pdg: null, ancTids: null, intIds: null, t0: vol.t0, arrivalTime, n,
@@ -494,19 +503,25 @@ self.onmessage = async function(e) {
     mountUrl(base + '/' + manifest.hits, 'hits.h5');
     mountUrl(base + '/' + manifest.sensor, 'sensor.h5');
     mountUrl(base + '/' + manifest.step_deposit, 'step_deposit.h5');
+    mountUrl(base + '/' + manifest.corr, 'corr.h5');
     hitsF = new h5wasm.File('/hits.h5', 'r');
     sensorF = new h5wasm.File('/sensor.h5', 'r');
     depoF = new h5wasm.File('/step_deposit.h5', 'r');
+    corrF = new h5wasm.File('/corr.h5', 'r');
     stepFs = manifest.steps.map((u, i) => {
       mountUrl(base + '/' + u, 'step' + i + '.h5');
       return new h5wasm.File('/step' + i + '.h5', 'r');
     });
+    truthFs = manifest.mctruth.map((u, i) => {
+      mountUrl(base + '/' + u, 'mctruth' + i + '.h5');
+      return new h5wasm.File('/mctruth' + i + '.h5', 'r');
+    });
 
-    // The three files of one run carry the same config
+    // The four files of one run carry the same config
     const cfg = depoF.get('config');
-    for (const f of [hitsF, sensorF]) {
+    for (const f of [hitsF, sensorF, corrF]) {
       if (readAttr(f.get('config'), 'batch_timestamp') !== readAttr(cfg, 'batch_timestamp')) {
-        throw new Error('the sensor, hits and step_deposit files are not from one run');
+        throw new Error('the sensor, hits, step_deposit and corr files are not from one run');
       }
     }
 
