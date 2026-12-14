@@ -14,6 +14,8 @@ import numpy as np
 import pytest
 import yaml
 
+from stepfiles import write_job
+
 pytestmark = [pytest.mark.slow, pytest.mark.requires_kernels]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,28 +54,17 @@ DPROD = {'job_id': [3, 3, 4], 'event_id': [1000, 1001, 1002], 'job_event': [7, 8
 
 def _write_step_file(path):
     rng = np.random.default_rng(5)
-    with h5py.File(path, 'w') as f:
-        f.create_group('schema').attrs['role'] = 'step'
-        for i, n in enumerate(N_STEPS):
-            g = f.create_group(f'entry_{i:06d}')
-            start = rng.uniform([-150, -100, -100], [-50, 100, 100])
-            pos = start + np.linspace(0, 1, n)[:, None] * np.array([30., 40., 20.])
-            g['positions'] = pos.astype('f4')
-            g['t'] = np.zeros(n, 'f4')
-            g['de'] = np.full(n, 0.5, 'f4')
-            g['dx'] = np.full(n, 0.3, 'f2')
-            g['theta'] = np.zeros(n, 'f2')
-            g['phi'] = np.zeros(n, 'f2')
-            g['p'] = np.ones(n, 'f4')
-            g['track_id'] = np.zeros(n, 'i4')
-        f['event/geant4'] = np.zeros(len(N_STEPS))
-        for k, v in DPROD.items():
-            f[f'dprod/events/{k}'] = np.asarray(v, np.int64)
+    events = []
+    for n in N_STEPS:
+        start = rng.uniform([-150, -100, -100], [-50, 100, 100])
+        events.append(dict(positions=start + np.linspace(0, 1, n)[:, None]
+                           * np.array([30., 40., 20.])))
+    write_job(path, events, DPROD)
 
 
 def _run(tmp_path, patch='', workers=2, total_pad=TOTAL_PAD):
     """Run run_batch with *patch* (Python, run before main) in a subprocess."""
-    step = str(tmp_path / 'step.h5')
+    step = str(tmp_path / 'job_step.h5')
     _write_step_file(step)
     cfg = str(tmp_path / 'detector.yaml')
     with open(cfg, 'w') as f:

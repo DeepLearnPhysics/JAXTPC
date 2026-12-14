@@ -2,10 +2,9 @@
 Entry naming and identity attributes of production files (sensor, hits,
 step_deposit, corr).
 
-Format 4 (this version): step_deposit rows in step-file order with an explicit
-``group`` column (volume groups numbered by first row); hits groups numbered per
-plane (block position, no ``group_ids``); the corr file links them. Format 3:
-``group_runs`` and volume-level hits ``group_ids``.
+Format 4: step_deposit rows in step-file order with an explicit ``group``
+column (volume groups numbered by first row); hits groups numbered per plane
+(block position); the corr file links them. See docs/production/data-formats.md.
 
 * ``config.attrs['format_version']`` is :data:`FORMAT_VERSION`.
 * One group per event, named ``entry_NNNNNN``: NNNNNN is the entry's position

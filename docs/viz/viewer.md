@@ -1,7 +1,7 @@
 # Interactive viewer & GIF export
 
 Two tools render **production output** (the `sensor` / `hits` / `step_deposit`
-HDF5 files of one run, with the edep-sim step files it read) without re-running
+/ `corr` HDF5 files of one run, with the edep-sim step and mctruth files it read) without re-running
 the simulation:
 
 - **`jaxtpc-viewer`** (`viewer/serve_viewer.py`) — a local HTTP server that
@@ -16,7 +16,7 @@ Both are installed as console scripts by `pip install -e .`; you can equally run
 
 `jaxtpc-viewer` serves a production run and opens a browser viewer with a 3D
 step display, 2D wire/pixel sensor panels, correspondence highlighting (the
-groups of step_deposit and hits), drift animation, and the group charge on hover.
+groups of step_deposit, and of hits through corr), drift animation, and the group charge on hover.
 
 ```bash
 # One run in the directory: open the browser
@@ -35,10 +35,11 @@ files), so large files load incrementally.
 ### Layout
 
 Files are `{dataset}_{role}_{name}.h5` (`name` = `run_batch --merge-output`),
-flat or in `sensor/`, `hits/`, `step_deposit/` subdirectories; the directory (or
-`--dataset`) must select exactly one run with all three. The step files are the
-ones in step_deposit's `config/source_files` (or `--step`, in the same order);
-each entry's steps are entry `source_event_idx` of step file `source_index`. An
+flat or in `sensor/`, `hits/`, `step_deposit/`, `corr/` subdirectories; the
+directory (or `--dataset`) must select exactly one run with all four. The step
+files are the ones in step_deposit's `config/source_files` (or `--step`, in the
+same order); each entry's steps are entry `source_event_idx` of step file
+`source_index`, and their track ids are in the mctruth file beside each. An
 optional GOOP optical file, `{dataset}_sensor_optical_{name}.h5`, adds the
 OPTICAL view. Grid, anode, drift direction and velocity come from the files'
 config.
@@ -79,8 +80,8 @@ The server binds to `127.0.0.1` (localhost only) and prints the URL
 
 `jaxtpc-export-gif` reads a **step_deposit** file and the step files it names
 and renders the steps inside the volumes as a rotating 3D point cloud with
-Matplotlib, cycling through the color modes **Energy Deposit → Track ID** (the
-step file's `track_id`).
+Matplotlib, cycling through the color modes **Energy Deposit → Track ID**
+(`track_id` from the mctruth file beside each step file).
 
 ```bash
 # Default: 12s rotation, 30fps, 1440x1440, 100k points

@@ -17,8 +17,8 @@ Interactive 3D/2D visualization and GIF export for JAXTPC production data.
 
 ## Interactive Viewer
 
-Serves one `run_batch` output (the `sensor`, `hits` and `step_deposit` files)
-and the edep-sim step files it was made from, and opens a browser-based viewer
+Serves one `run_batch` output (the `sensor`, `hits`, `step_deposit` and `corr`
+files) and the edep-sim step and mctruth files it was made from, and opens a browser-based viewer
 with 3D step display, 2D wire/pixel sensor panels, correspondence highlighting,
 drift animation and the group charge on hover.
 
@@ -36,9 +36,11 @@ python3 viewer/serve_viewer.py production_run/ --step job0_step.h5 job1_step.h5
 ```
 
 Files are `{dataset}_{role}_{name}.h5` (`name` = `--merge-output`), flat or in
-`sensor/`, `hits/`, `step_deposit/` subdirectories. The step files are the ones in
-step_deposit's `config/source_files` (or `--step`); each entry's steps are entry
-`source_event_idx` of step file `source_index`. An optional GOOP optical file,
+`sensor/`, `hits/`, `step_deposit/`, `corr/` subdirectories. The step files are the
+ones in step_deposit's `config/source_files` (or `--step`); each entry's steps are
+entry `source_event_idx` of step file `source_index`, their track ids (truth) in the
+mctruth file beside each step file. The hits groups are linked to the steps
+through corr. An optional GOOP optical file,
 `{dataset}_sensor_optical_{name}.h5`, adds the OPTICAL view.
 
 Compressed output (`--codec`, default blosc-zstd) is read with the blosc, zstd,
@@ -59,7 +61,7 @@ lz4 and lzf filters of `h5wasm-plugins`, loaded from the CDN with h5wasm.
 ## GIF Export
 
 Generates a rotating 3D point cloud GIF of the steps of one entry, cycling
-through the color modes Energy Deposit and Track ID (the step file's `track_id`).
+through the color modes Energy Deposit and Track ID (`track_id` from the mctruth file).
 It reads a step_deposit file and the step files it names (or `--step`).
 
 ### Usage

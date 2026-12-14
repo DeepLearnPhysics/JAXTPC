@@ -61,7 +61,7 @@ The flags below are the ones that matter for a production run. Run
 | `--config` | `config/cubic_wireplane_config.yaml` | Detector geometry/physics YAML. |
 | `--production-config` | none | Load profiler-tuned capacities + thresholds. |
 | `--dataset` | `sim` | Filename prefix for all output files. |
-| `--outdir` | `.` | Output root; `sensor/`, `hits/`, `step_deposit/`, `logs/` subdirs are created under it. |
+| `--outdir` | `.` | Output root; `sensor/`, `hits/`, `step_deposit/`, `corr/`, `logs/` subdirs are created under it. |
 | `--events` | all | Cap the number of events per input file. |
 | `--event-id-offset` | 0 | Inputs without `/dprod/events`: added to the running entry index to make `event_id`. |
 | `--production-version` | none | Recorded in the output config. |
@@ -133,8 +133,9 @@ For each event the driver:
    `DetectorSimulator.process_event` — recombination, drift + lifetime
    attenuation, diffusion-convolved wire/pixel response, and (optionally)
    electronics, noise, digitization, and track-hit correspondence.
-3. **Saves** one entry to each of `sensor/`, `hits/` and `step_deposit/`, with
-   the sparse conversion and hits encoding done off the main thread.
+3. **Saves** one entry to each of `sensor/`, `hits/`, `step_deposit/` and
+   `corr/`, with the sparse conversion, hits encoding and the format-4 numbering
+   (step_deposit order, plane-local hits) done off the main thread.
 
 ## Threaded save architecture
 
@@ -161,8 +162,8 @@ read_q ──▶ main loop ──▶ save_queue ──▶ worker 1 ─┐
 - **Save workers.** `--workers` threads pull from `save_queue`, run
   `to_sparse` + hits encoding (numpy, GIL-free — these parallelize), and write
   the HDF5. Each output file has its own lock, so one worker can write the
-  sensor file while another writes hits or step_deposit. Every worker takes
-  the locks in the same order (sensor → hits → step_deposit) and holds at most
+  sensor file while another writes hits, step_deposit or corr. Every worker takes
+  the locks in the same order (sensor → hits → step_deposit → corr) and holds at most
   one at a time, so there is no deadlock.
 
 !!! tip "Diagnose the pipeline"

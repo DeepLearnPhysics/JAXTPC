@@ -26,6 +26,7 @@ import h5py
 import numpy as np
 
 from production.entries import FORMAT_VERSION
+from tools.loader import spread_bits3
 
 
 # ---------------------------------------------------------------------------
@@ -419,21 +420,6 @@ def save_event_hits(f, event_key, hits_data, source_event_idx, unit, cfg,
             g.attrs['n_groups'] = len(enc['group_sizes'])
 
 
-def group_runs(group_ids):
-    """Run lengths of 1-based group ids that are consecutive along the rows
-    (group k is run k-1); raises if they are not. (Format 3 layout.)"""
-    g = np.asarray(group_ids)
-    if len(g) == 0:
-        return np.zeros(0, dtype=np.uint16)
-    d = np.diff(g)
-    if g[0] != 1 or not np.all((d == 0) | (d == 1)):
-        raise RuntimeError('group ids are not consecutive runs along the step rows')
-    runs = np.diff(np.r_[np.flatnonzero(np.r_[True, d != 0]), len(g)])
-    if runs.max() > np.iinfo(np.uint16).max:
-        raise RuntimeError('group longer than 65535 steps')
-    return runs.astype(np.uint16)
-
-
 def _smallest_uint(a):
     a = np.asarray(a)
     m = int(a.max()) if a.size else 0
@@ -448,8 +434,8 @@ def step_deposit_order(rows, group_ids):
 
     ``rows``: the step-file row of each deposit (the simulator's order);
     ``group_ids``: the simulator's 1-based group of each deposit. ``order``
-    puts the deposits in step-file order (the rows ascending), which is
-    position order for a position-ordered step file. ``relabel`` maps a
+    puts the deposits in step-file order (the rows ascending), i.e. position
+    order (edep-sim format 4). ``relabel`` maps a
     simulator group id to its written id: groups are numbered 1..G by their
     first row in that order (index 0 unused, 0). Both are functions of the
     step file's order alone, so they carry nothing the step file does not show.
@@ -480,14 +466,6 @@ def event_relabels(deposits):
     return out
 
 
-def _spread3(v):
-    v = v.astype(np.uint64) & np.uint64(0x1fffff)
-    for s, m in ((32, 0x1f00000000ffff), (16, 0x1f0000ff0000ff), (8, 0x100f00f00f00f00f),
-                 (4, 0x10c30c30c30c30c3), (2, 0x1249249249249249)):
-        v = (v | (v << np.uint64(s))) & np.uint64(m)
-    return v
-
-
 def block_keys(centers, sizes, charge):
     """Per block, the sort keys of ``block_order`` (most significant first):
     the Morton code of its reference cell (``centers``: list of int arrays,
@@ -499,7 +477,7 @@ def block_keys(centers, sizes, charge):
     code = np.zeros(n, dtype=np.uint64)
     for a, c in enumerate(centers):
         q = np.clip(np.asarray(c, np.int64) + 32768, 0, 2 ** 21 - 1)
-        code |= _spread3(q) << np.uint64(a)
+        code |= spread_bits3(q) << np.uint64(a)
     q = np.asarray(charge, dtype=np.int64)
     if n:
         start = np.r_[0, np.cumsum(sizes)[:-1]]
