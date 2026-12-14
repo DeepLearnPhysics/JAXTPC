@@ -81,7 +81,8 @@ For each event, `run_batch.py`:
 4. **Saves** one entry to each file (in worker threads): `sensor/` (sparse
    thresholded readout), `hits/` (per-group charge per cell, selected by
    `save.select_hits`, groups numbered per plane), `step_deposit/` (per-step
-   charge, photons, groups, readout-window bits, rows in step-file order) and
+   charge, photons, groups, readout-window bits and drift shift, rows in
+   step-file order) and
    `corr/` (the volume group of each hits group). No order or id in a file a
    model reads follows the particles; see
    [data-formats](../docs/production/data-formats.md).

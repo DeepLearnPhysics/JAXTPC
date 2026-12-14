@@ -49,7 +49,7 @@ JAXTPC/
 │   └── threshold_analysis.py  # Post-sim sweep → threshold_adc, hits_threshold
 ├── calib/                     # SCE calibration from cosmic muons (stage 1 image fits, stage 2 field + globals, bake; banded_gn, drift_velocity)
 ├── closure/cosmic/            # Closure test of calib on a synthetic truth (run_stage1/2, iterate.py Slurm driver)
-├── tests/                     # Pytest suite (466 tests, CPU-only, synthetic data)
+├── tests/                     # Pytest suite (464 tests, CPU-only, synthetic data)
 │   └── conftest.py            # Fixtures: jax_key, minimal_detector_config, ...
 ├── viewer/                    # Interactive 3D/2D HTML viewer + GIF export
 │   ├── serve_viewer.py        # Local HTTP server with byte-range HDF5 support
@@ -223,7 +223,7 @@ The profiler scans data (CPU) and benchmarks the sim (GPU, chunks + maxg_medium 
 Input is edep-sim step files (`config.attrs['format_version'] == 3` output). The events of all `--data` inputs, in order, go into one file set named by `--merge-output NAME`:
 - `{dataset}_sensor_{NAME}.h5` — sparse thresholded readout (delta-encoded; wire uint16 if digitized, pixel int32)
 - `{dataset}_hits_{NAME}.h5` — per plane, the cells of each group (1-based ids per volume) and the group's charge there, as int32 in units of `hits_threshold/16` (wire: charge before the detector response, so it does not sum to the sensor; pixel: the sensor signal, gated on the sensor cells — `save.select_hits`)
-- `{dataset}_step_deposit_{NAME}.h5` — per volume, the step-file rows inside it, their charge and photons, the group runs and the readout-window bits
+- `{dataset}_step_deposit_{NAME}.h5` — per volume, the step-file rows inside it, their charge and photons, the group runs, the readout-window bits and the drift shift (where the drift put the charge beyond the nominal drift: space charge; 0 without it)
 
 Labels are written by pysupera. The schema is in `docs/production/data-formats.md`.
 
@@ -241,7 +241,7 @@ from production.load import (output_paths, build_viz_config, load_event_sensor,
 paths = output_paths('output/', 'sim', 'run0')                 # {sensor, hits, step_deposit}
 viz_config = build_viz_config(paths['sensor'])
 signals, attrs, pedestals = load_event_sensor(paths['sensor'], 0, as_sparse=True)
-steps = load_event_steps(paths['step_deposit'], 0)  # per volume: step columns + charge, photons, group, in_window
+steps = load_event_steps(paths['step_deposit'], 0)  # per volume: step columns + charge, photons, group, in_window, drift_shift, apparent_mm
 hits = load_hits(paths['hits'], 0)                  # {(volume, plane): coordinates, group, charge}
 g2t = group_tracks(steps)                           # per volume: track_id of each group (1-based)
 ```

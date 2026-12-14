@@ -141,11 +141,17 @@ def compute_volume_physics(
     )
 
     # Apply SCE drift corrections: time is primary, distance derived from it
+    nominal_time, nominal_yz = drift_time, yz
     drift_dist, drift_time, yz = apply_drift_corrections(
         drift_time, yz,
         sce.drift_time_corr_us, sce.drift_yz_corr_cm,
         sim_params.velocity_cm_us,
     )
+    # Where the drift put the charge relative to the nominal drift. Differences
+    # of the corrected and uncorrected values, so exactly 0 without SCE.
+    drift_shift = jnp.concatenate(
+        [(sim_params.velocity_cm_us * (drift_time - nominal_time))[:, None],
+         yz - nominal_yz], axis=1)
 
     return VolumeIntermediates(
         charges=charges,
@@ -157,6 +163,7 @@ def compute_volume_physics(
         t0_us=deposits.t0_us,
         interaction_ids=deposits.interaction_ids,
         root_track_ids=deposits.root_track_ids,
+        drift_shift_cm=drift_shift,
     )
 
 

@@ -25,6 +25,10 @@ class DepositData(NamedTuple):
     #: per volume, uint8 per deposit: bit p set when its charge reaches plane p
     #: inside the readout window. Set by DetectorSimulator.process_event.
     in_window: Any = None
+    #: per volume, (N, 3) float32 mm per deposit, global axes: where the drift put
+    #: its charge minus where the nominal drift would (see VolumeIntermediates.
+    #: drift_shift_cm); exactly 0 without space charge. Set by process_event.
+    drift_shift: Any = None
 
 
 class VolumeDeposits(NamedTuple):
@@ -644,6 +648,13 @@ class VolumeIntermediates(NamedTuple):
     t0_us: jnp.ndarray             # (N,) initial deposit time in μs
     interaction_ids: jnp.ndarray    # (N,) interaction label (int16)
     root_track_ids: jnp.ndarray  # (N,) primary shower ancestor (int32)
+    #: (N, 3) local frame, cm: where the drift puts the charge minus where the
+    #: nominal drift would -- (v * (T - T_nominal), dy, dz), T the drift time to
+    #: the anode after the space-charge correction and its clamp at 0, T_nominal
+    #: = x_local / v, (dy, dz) the transverse displacement. Exactly 0 without
+    #: space charge. The readout position of the charge in the nominal frame is
+    #: (v * (t0 + T_nominal), y, z) + drift_shift_cm.
+    drift_shift_cm: jnp.ndarray
 
 
 class PlaneIntermediates(NamedTuple):

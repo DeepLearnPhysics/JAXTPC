@@ -150,7 +150,6 @@ def write_config3(f, role, cfg, params, recomb_model, dataset_name, sources, n_e
     g.attrs['include_sce'] = thresholds['sce'] is not None
     if thresholds['sce'] is not None:
         g.attrs['sce_path'] = thresholds['sce']
-    write_sce_config(g, getattr(params, 'sce_models', None), thresholds['sce'] is not None)
     g.attrs['detector_config_yaml'] = detector_yaml
     g.attrs['n_volumes'] = cfg.n_volumes
     g.attrs['readout_type'] = cfg.volumes[0].readout_type
@@ -175,33 +174,6 @@ def write_config3(f, role, cfg, params, recomb_model, dataset_name, sources, n_e
     if pedestals is not None:
         g.create_dataset('pedestals', data=pedestals)
         g.attrs['n_bits'] = digitization_config.n_bits
-
-
-def write_sce_config(g, sce_models, include_sce):
-    """config/sce: the space-charge maps exactly as the simulator applied them.
-
-    The distinct maps (U, Nx, Ny, Nz, 6) in the volume-local frame, edge-padded
-    to a common grid (channels in tools.apparent.SCE_CHANNELS), and the
-    per-volume record that places them. With these and the rest of /config,
-    tools.apparent.apparent_position reproduces where the readout put any point
-    without the input map file. Nothing is written when SCE is off.
-    """
-    if include_sce != (sce_models is not None):
-        raise ValueError(f'include_sce is {include_sce} but the simulator params '
-                         f'{"carry no" if sce_models is None else "carry"} SCE maps')
-    if sce_models is None:
-        return
-    from tools.apparent import SCE_CHANNELS
-    s = g.create_group('sce')
-    s.create_dataset('maps', data=np.asarray(sce_models.maps, dtype=np.float32), **_COMPRESSION)
-    vols = sce_models.volumes
-    s.create_dataset('map_index', data=np.asarray(vols.map_index).astype(np.int32))
-    for k in ('origin_cm', 'spacing_cm', 'velocity_cm_us', 'x_sign'):
-        s.create_dataset(k, data=np.asarray(getattr(vols, k), dtype=np.float32))
-    s.attrs['channels'] = np.array(SCE_CHANNELS, dtype=h5py.string_dtype())
-    s.attrs['frame'] = ('volume-local, cm: x = drift_direction * (x_anode - x), '
-                        'y - y_center, z - z_center')
-    s.attrs['interpolation'] = 'trilinear, clamped to the grid (tools.apparent.interpolate)'
 
 
 def input_file_record(paths):
@@ -530,6 +502,10 @@ def save_event_step_deposit(f, event_key, deposits, source_event_idx, event_id, 
     group       the deposit's volume group, 1..n_groups (attr), numbered by its
                 first row; smallest unsigned type
     in_window   bit p set when the charge reaches plane p in the readout window
+    drift_shift (N, 3) float32 mm, global axes: where the drift put the charge
+                minus where the nominal drift would; the readout position of
+                the step in the nominal frame is (x - drift_direction * v * t,
+                y, z) + drift_shift. Exactly 0 without space charge.
     """
     if relabels is None:
         relabels = event_relabels(deposits)
@@ -548,6 +524,7 @@ def save_event_step_deposit(f, event_key, deposits, source_event_idx, event_id, 
         _put(vg, 'group', _smallest_uint(relabel[np.asarray(vol.group_ids[:n],
                                                            dtype=np.int64)][order]))
         _put(vg, 'in_window', np.asarray(deposits.in_window[v][:n], dtype=np.uint8)[order])
+        _put(vg, 'drift_shift', np.asarray(deposits.drift_shift[v][:n], dtype=np.float32)[order])
 
 
 def save_event_corr(f, event_key, maps, source_event_idx, cfg, event_id, attrs):

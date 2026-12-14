@@ -604,7 +604,7 @@ class DetectorSimulator:
                 in_window = _window_bits([pixel_int.tick_us], readout_window_us)
 
                 return (stacked_signal, stacked_hits, vol_qs, vol_int.charges,
-                        vol_int.photons, in_window)
+                        vol_int.photons, in_window, vol_int.drift_shift_cm)
 
         else:
             # Wire readout
@@ -691,7 +691,7 @@ class DetectorSimulator:
                 in_window = _window_bits(plane_ticks, readout_window_us)
 
                 return (stacked_signal, stacked_hits, vol_qs, vol_int.charges,
-                        vol_int.photons, in_window)
+                        vol_int.photons, in_window, vol_int.drift_shift_cm)
 
         # ── Production JIT ──
         def _sce_volumes(sim_params):
@@ -829,7 +829,8 @@ class DetectorSimulator:
         stacked_deps = jax.tree.map(lambda *xs: jnp.stack(xs), *deposits.volumes)
         self._check_sce_params(sim_params)
         raw_out = self._calculator_jit(sim_params, stacked_deps, noise_key)
-        stacked_signal, stacked_hits, all_qs, all_charges, all_photons, all_in_window = raw_out
+        (stacked_signal, stacked_hits, all_qs, all_charges, all_photons, all_in_window,
+         all_shift) = raw_out
 
         # Unstack signals
         response_signals = {}
@@ -958,10 +959,16 @@ class DetectorSimulator:
             for v, vol in enumerate(deposits.volumes)
         )
         # per deposit, bit p set when its charge reaches plane p inside the
-        # readout window (the window cut of compute_plane/pixel_physics)
+        # readout window (the window cut of compute_plane/pixel_physics), and
+        # the drift shift in global axes, mm (local x = drift_direction *
+        # (x_anode - x), so a global x shift is -drift_direction times the local)
         filled_deposits = deposits._replace(
             volumes=filled_volumes,
-            in_window=tuple(all_in_window[v] for v in range(n_volumes)))
+            in_window=tuple(all_in_window[v] for v in range(n_volumes)),
+            drift_shift=tuple(
+                np.asarray(all_shift[v], dtype=np.float32)
+                * np.array([-cfg.volumes[v].drift_direction * 10.0, 10.0, 10.0], np.float32)
+                for v in range(n_volumes)))
 
         return response_signals, track_hits, filled_deposits
 

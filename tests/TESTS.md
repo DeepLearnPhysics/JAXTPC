@@ -23,18 +23,16 @@ Smoke tests for `examples/`. `test_mcs_forward_model` (MCS forward-model physics
 checks, no detector) runs by default; the end-to-end example runs (muon fit and
 event display, MCS globals fit, small segments run) need `JAXTPC_SLOW_TESTS=1`.
 
-### test_apparent.py (11 tests)
+### test_drift_shift.py (5 tests)
 
-Apparent (nominal-frame) position of a point, `tools/apparent.py`, and the applied SCE maps in `/config/sce`.
+The drift shift: where the simulator's drift put each deposit's charge minus where the nominal drift would (`VolumeIntermediates.drift_shift_cm`, `DepositData.drift_shift`, `step_deposit/drift_shift`).
 
 | Test | What it checks |
 |------|----------------|
-| Nominal formula | SCE off: x - drift_direction * v * t, y/z unchanged, both drift directions |
-| Volume assignment | Same volume as build_deposit_data, faces and outside points included |
-| Simulator chain | SCE on: equals loader -> SCE closure -> compute_volume_physics (t0 + drift time, displaced y/z) |
-| Interpolation | numpy trilinear == interpolate_maps, on and off the grid |
-| Constant shift / clamp | Analytic shift with delta t scaled by the map velocity; negative drift time clamped |
-| /config/sce | write_config3 -> read_geometry round trip; include_sce without maps raises |
+| No SCE | Exactly 0 (not merely small) |
+| Constant map | (v_map * delta t, dy, dz) in the local frame at runtime velocities 0.16 and 0.12 cm/us |
+| Clamp | A drift time made negative is clamped: a deposit 1 cm from the anode is read out at the anode |
+| Global axes | process_event: x shift -drift_direction * v_map * delta t in both volumes; a simulator without SCE gives exactly 0 |
 
 ### test_recombination.py (11 tests)
 
@@ -185,7 +183,7 @@ The modules above are documented test-by-test; the remaining suites are listed h
 | test_sce_sim.py | 8 | Through the simulator (marked `slow`): a constant-displacement map == no SCE with the deposits moved by D, both drift directions (scan, vmap); map-value gradients through `forward_segments` vs finite differences (5 channels); `forward` / `forward_segments` == `process_event` with a map |
 | test_electronics.py | 23 | RC⊗RC electronics shaping (`tools/electronics.py`) and ADC digitization |
 | test_output.py | 10 | Output format conversion (`tools/output.py`): dense ↔ sparse ↔ bucketed, threshold application |
-| test_pipeline.py | 22 | Production path (`process_event`) on a compact detector: output layout, track-hit charge per track = attenuated charge, `qs_fractions`, velocity response, default SimParams, compile-cache counts, mirror symmetry of the volumes, dense == bucketed; plus hand-placed deposits on the full detector |
+| test_pipeline.py | 23 | Production path (`process_event`) on a compact detector: output layout, track-hit charge per track = attenuated charge, `qs_fractions`, `in_window` bits, a drift shift of exactly 0 without SCE, velocity response, default SimParams, compile-cache counts, mirror symmetry of the volumes, dense == bucketed; plus hand-placed deposits on the full detector |
 | test_pipeline_forward.py | 22 | Differentiable path: relative L2 against production per plane at uniform pitch, at uniform and mixed pitch; `forward_segments` == `forward`; XLA compile counts; every EMB SimParams gradient vs float64 finite differences |
 | test_birks.py | 23 | Birks recombination: hand-computed R, light by energy conservation, dQ/dA_B, dQ/dk_B, dQ/dE vs finite differences; `birks` through `process_event` (wire and a 64 x 64 pixel detector) and `forward`, forward == production, Birks gradients through `forward` vs float64 finite differences; agreement with larnd-sim-jax's Birks to float32 (marked `requires_larndsim`, skipped when `larndsim` cannot be imported) |
 | test_pipeline_forward_slow.py | 4 | EMB / Modified Box signal ratio = survival ratio, Modified Box gradients, gradients through deposit positions (marked `slow`) |
@@ -197,7 +195,7 @@ The modules above are documented test-by-test; the remaining suites are listed h
 | test_box_track_hits.py | 9 | Box (group-as-bucket) track-hits path; `CapacityOverflow` with reason `maxg_overflow`, `max_keys_overflow` (box and merge), `max_buckets_overflow` |
 | test_qs_fractions.py | 5 | Per-deposit charge-share fractions (`qs_fractions`) |
 | test_pixel_kernel_window.py | 3 | Pixel kernel output window is centred on the deposit pixel: mirror symmetry under u → −u |
-| test_production_format.py | 19 | Production format 4 (`tools/loader.py`, `production/save.py`, `production/load.py`): edep-sim step files read through mctruth in Geant4 and file order, format 3 refused, the step order and its ties, volume split; files that do not depend on track numbering; step_deposit rows in step-file order with groups numbered by first row; plane-local hits and corr (block order a function of the hits, independent of the simulator's numbering; round trip through corr for wire and pixel); merged inputs and group tracks; `select_hits` (pixel gating on the stored sensor cells, largest entry per cell, negative charges and ties; wire cut), stored charge unit; `CapacityOverflow('total_pad_overflow')` from the loader, the exception's reason check and pickling |
+| test_production_format.py | 19 | Production format 4 (`tools/loader.py`, `production/save.py`, `production/load.py`): edep-sim step files read through mctruth in Geant4 and file order, format 3 refused, the step order and its ties, volume split; files that do not depend on track numbering; step_deposit rows in step-file order with groups numbered by first row and their drift shift, the steps' readout positions in the nominal frame (`load_event_steps` `apparent_mm`); plane-local hits and corr (block order a function of the hits, independent of the simulator's numbering; round trip through corr for wire and pixel); merged inputs and group tracks; `select_hits` (pixel gating on the stored sensor cells, largest entry per cell, negative charges and ties; wire cut), stored charge unit; `CapacityOverflow('total_pad_overflow')` from the loader, the exception's reason check and pickling |
 | test_run_batch.py | 6 | `production/run_batch.py` as a subprocess with a timeout (marked `slow`): a `total_pad` overflow skips the event (entry gap, `skipped/` rows in all four files, summary counts, exit 0), an empty `skipped/` when nothing is skipped, and a plain `RuntimeError` in the simulation, a failing save (threaded and serial) or a failing read exit non-zero |
 | test_input_files.py | 1 | `production/save.py:input_file_record` / `write_input_files`: path and sha256 of each simulator input file in the output config |
 | test_response_invariants.py | 10 | Response invariants: charge independent of sub-pitch offset, wire-tiling repair of the collection kernel, sub-tick phase does not change width, index conventions of deposit preparation and bucket mapping agree |
