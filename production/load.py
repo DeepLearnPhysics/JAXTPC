@@ -155,8 +155,8 @@ def load_step(step_path, event_idx):
 
 def load_step_deposit(path, event_idx):
     """step_deposit of one entry: (entry attributes, {volume: {step_index,
-    charge, photons, group, in_window}}), rows in step-file order; group is the
-    1-based volume group (hits reach it through the corr file)."""
+    charge, photons, group, in_window, drift_shift}}), rows in step-file order;
+    group is the 1-based volume group (hits reach it through the corr file)."""
     out = {}
     with h5py.File(path, 'r') as f:
         e = f[entry_key(event_idx)]
@@ -166,7 +166,8 @@ def load_step_deposit(path, event_idx):
             out[int(vk.split('_')[1])] = {
                 'step_index': np.cumsum(g['step_index'][()].astype(np.int64)),
                 'charge': g['charge'][()], 'photons': g['photons'][()],
-                'group': g['group'][()].astype(np.int32), 'in_window': g['in_window'][()]}
+                'group': g['group'][()].astype(np.int32), 'in_window': g['in_window'][()],
+                'drift_shift': g['drift_shift'][()]}
     return attrs, out
 
 
@@ -215,12 +216,17 @@ def load_event_steps(step_deposit_path, event_idx, step_files=None):
 
     Returns a list, one dict per volume: positions_mm (N, 3), de, dx, theta,
     phi, t0_us, track_id (truth, from mctruth), charge, photons, group
-    (1-based volume group), in_window, step_index (step-file row).
+    (1-based volume group), in_window, drift_shift (mm), apparent_mm (the
+    readout position in the nominal frame, :func:`apparent_mm`), step_index
+    (step-file row).
     """
     if step_files is None:
         with h5py.File(step_deposit_path, 'r') as f:
             step_files = [s.decode() for s in f['config/source_files'][()]]
     attrs, depo = load_step_deposit(step_deposit_path, event_idx)
+    with h5py.File(step_deposit_path, 'r') as f:
+        velocity_cm_us = float(f['config'].attrs['velocity_cm_us'])
+        drift_direction = np.asarray(f['config'].attrs['drift_direction']).reshape(-1)
     step = load_step(step_files[int(attrs['source_index'])], int(attrs['source_event_idx']))
     volumes = []
     for v in range(int(attrs['n_volumes'])):
@@ -235,9 +241,24 @@ def load_event_steps(step_deposit_path, event_idx, step_files=None):
             't0_us': (step['t'][rows] / np.float32(1000.0)).astype(np.float32),
             'track_id': step['track_id'][rows],
             'charge': d['charge'], 'photons': d['photons'], 'group': d['group'],
-            'in_window': d['in_window'], 'step_index': rows,
+            'in_window': d['in_window'], 'drift_shift': d['drift_shift'],
+            'step_index': rows,
         })
+        volumes[-1]['apparent_mm'] = apparent_mm(
+            volumes[-1]['positions_mm'], volumes[-1]['t0_us'], d['drift_shift'],
+            int(drift_direction[v]), velocity_cm_us)
     return volumes
+
+
+def apparent_mm(positions_mm, t0_us, drift_shift_mm, drift_direction, velocity_cm_us):
+    """Where the readout put each step's charge, in the nominal drift frame
+    (the hits' frame: x from the arrival time with every interaction at t = 0
+    and a uniform drift at ``velocity_cm_us``; y, z where it reached the
+    anode), mm: ``(x - drift_direction * v * t0, y, z) + drift_shift``, the
+    drift shift being what the simulator's drift did beyond the nominal one."""
+    out = np.asarray(positions_mm, dtype=np.float64) + np.asarray(drift_shift_mm, np.float64)
+    out[:, 0] -= drift_direction * velocity_cm_us * 10.0 * np.asarray(t0_us, np.float64)
+    return out
 
 
 def group_tracks(volumes):

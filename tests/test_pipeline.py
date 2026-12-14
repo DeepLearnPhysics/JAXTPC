@@ -82,6 +82,13 @@ class TestOutputLayout:
         assert w.dtype == np.uint8 and w.shape == (len(deposits.volumes), sim.config.total_pad)
         assert w.max() < (1 << n_planes)
 
+    def test_drift_shift_zero_without_sce(self, sim, sim_results):
+        """(total_pad, 3) float32 per volume, exactly 0: no space charge, nominal drift."""
+        _, _, deposits = sim_results
+        for s in deposits.drift_shift:
+            assert s.dtype == np.float32 and s.shape == (sim.config.total_pad, 3)
+            assert not np.any(s)
+
 
 # ---------------------------------------------------------------------------
 # Track hits

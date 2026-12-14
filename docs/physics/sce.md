@@ -152,6 +152,13 @@ displacement** of where and when the charge arrives. The corrected drift distanc
 then flows on into the diffusion level `s` (see [response kernels](response-kernels.md))
 and the corrected `(y, z)` into wire/pixel projection.
 
+The displacement each deposit actually got is kept: `VolumeIntermediates.drift_shift_cm`
+= `(velocity_cm_us * (corrected_time - drift_time_us), corrected_yz - positions_yz_cm)`,
+exactly 0 without SCE, written per step to the production `step_deposit` file as
+`drift_shift` (mm, global axes). Labels that must sit on the hits (particle end points,
+vertices) take it from there rather than evaluating the map again; see
+[data formats](../production/data-formats.md#step-deposit).
+
 ## Gradients
 
 The interpolation is built from JAX primitives and is linear in the map values,

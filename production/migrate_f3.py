@@ -27,7 +27,8 @@ and a re-simulated one are the same; see the format-4 PR for the check):
   StepOrder), without ``track_id`` / ``p``; mctruth unchanged plus
   ``steps/track_id``, ``steps/p``, ``steps/step_row``; ``format_version`` 4.
 * JAXTPC: step_deposit rows in the new step-file order with explicit groups
-  (``save.step_deposit_order``), hits numbered per plane
+  (``save.step_deposit_order``) and a zero ``drift_shift`` (format 3 without
+  space charge; one simulated with it is refused), hits numbered per plane
   (``save.plane_local_hits``), the corr file; sensor copied with
   ``format_version`` 4.
 * pysupera label: the per-group arrays (``volume_V/*``) permuted to the new
@@ -171,6 +172,11 @@ def migrate_jaxtpc(paths_in, paths_out, step_row_of, n_entries=None):
     Returns {entry: [relabel per volume]} for the label.
     """
     relabels = {}
+    with h5py.File(paths_in['step_deposit'], 'r') as di:
+        if bool(di['config'].attrs.get('include_sce', False)):
+            # format 3 has no drift shift, and with space charge it is not 0
+            raise ValueError(f"{paths_in['step_deposit']}: simulated with space charge; "
+                             f"its drift shift cannot be recovered without re-simulating")
     with h5py.File(paths_in['step_deposit'], 'r') as di, \
             h5py.File(paths_in['hits'], 'r') as hi, \
             h5py.File(paths_out['step_deposit'], 'w') as do, \
@@ -207,8 +213,10 @@ def migrate_jaxtpc(paths_in, paths_out, step_row_of, n_entries=None):
                                             charge=vg['charge'][()], photons=vg['photons'][()]))
                 orig.append(rows)
                 inw.append(vg['in_window'][()])
+            # no space charge (checked above): the simulator's drift shift is exactly 0
             dep = SimpleNamespace(volumes=tuple(vols), original_indices=tuple(orig),
-                                  in_window=tuple(inw))
+                                  in_window=tuple(inw),
+                                  drift_shift=tuple(np.zeros((len(r), 3), np.float32) for r in orig))
             save.save_event_step_deposit(do, k, dep, src_idx, ev_id, ident, rl)
             hits_data, maps, unit = {}, {}, None
             for vk in h:

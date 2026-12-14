@@ -210,8 +210,34 @@ volume are not in `step_deposit`.
                               by first row (smallest type that holds it)
     in_window   (N,) uint8    bit p set when the step's charge reaches plane p
                               inside the readout window
+    drift_shift (N, 3) float32  mm, global axes: where the simulator's drift put
+                              the step's charge minus where the nominal drift
+                              would; exactly 0 without space charge
     attrs: n_steps, n_groups
 ```
+
+**Where the readout put a step (the hits' frame).** The hits are in the
+*nominal drift frame*: x from the arrival time as if every interaction were at
+Geant4 t = 0 and the drift uniform at `config.attrs['velocity_cm_us']`, y and z
+where the charge reached the anode. A step at (x, y, z) and time t is there at
+
+```text
+apparent = (x - drift_direction * v * t, y, z) + drift_shift
+```
+
+with `drift_direction` per volume from `config.attrs`. The first term is the
+frame itself; `drift_shift` is what the simulator's drift actually did beyond
+it -- with space charge, `-drift_direction * v * (T - T_nominal)` along x (`T`
+its drift time to the anode after the map's correction and the clamp at 0) and
+its transverse displacement in y, z. It is computed in the simulator from the
+same values that place the charge on the readout, so it is not a second model
+of the drift; a label point (a particle's first or last point, a vertex) is put
+in the hits' frame with the drift shift of the charge it belongs to.
+`production.load.load_event_steps` returns it per step as `apparent_mm`.
+Measured on 100 doraemon events (pixel, 4.32 mm pitch, no space charge;
+158,866 particle first and last points): the nearest hit of the particle's own
+instance is a median 1.7 mm and at most 3.5 mm away, i.e. within the pixel
+the point falls in.
 
 ## Corr (truth)
 
@@ -238,7 +264,8 @@ paths = output_paths(outdir, dataset, name)          # {sensor, hits, step_depos
 signals, attrs, pedestals = load_event_sensor(paths['sensor'], i, as_sparse=True)
 steps = load_event_steps(paths['step_deposit'], i)   # per volume: the step file's columns,
                                                      # track_id (mctruth), charge, photons,
-                                                     # group, in_window
+                                                     # group, in_window, drift_shift,
+                                                     # apparent_mm
 hits = load_hits(paths['hits'], i, paths['corr'])    # {(volume, plane): coords, plane_group,
                                                      # group (from corr), charge}
 g2t = group_tracks(steps)                            # per volume: track of each group

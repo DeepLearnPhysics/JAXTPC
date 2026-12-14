@@ -211,7 +211,8 @@ def test_step_deposit_written_in_row_order(tmp_path):
                           charge=np.array([1.5, 2, 3, 4, 0, 0], 'f4'),
                           photons=np.array([5, 6, 7, 8, 0, 0], 'f4'))
     dep = SimpleNamespace(volumes=(vol,), original_indices=(np.array([9, 3, 7, 2]),),
-                          in_window=(np.array([7, 3, 0, 1, 0, 0], 'u1'),))
+                          in_window=(np.array([7, 3, 0, 1, 0, 0], 'u1'),),
+                          drift_shift=(np.arange(18, dtype='f4').reshape(6, 3),))
     p = str(tmp_path / 'd.h5')
     with h5py.File(p, 'w') as f:
         save_event_step_deposit(f, 'entry_000000', dep, 0, 5, {})
@@ -224,6 +225,7 @@ def test_step_deposit_written_in_row_order(tmp_path):
     assert d['group'].tolist() == [1, 2, 3, 2]
     assert d['charge'].tolist() == [4, 2, 3, 1.5]
     assert d['in_window'].tolist() == [1, 3, 0, 7]
+    assert d['drift_shift'].tolist() == [[9, 10, 11], [3, 4, 5], [6, 7, 8], [0, 1, 2]]
 
 
 def test_event_steps_follow_source_index(tmp_path):
@@ -239,16 +241,21 @@ def test_event_steps_follow_source_index(tmp_path):
     empty = SimpleNamespace(n_actual=0, group_ids=np.zeros(0, int), charge=np.zeros(0, 'f4'),
                             photons=np.zeros(0, 'f4'))
     dd = SimpleNamespace(volumes=(vol, empty), original_indices=dep.original_indices,
-                         in_window=(np.zeros(4, 'u1'), np.zeros(0, 'u1')))
+                         in_window=(np.zeros(4, 'u1'), np.zeros(0, 'u1')),
+                         drift_shift=(np.zeros((4, 3), 'f4'), np.zeros((0, 3), 'f4')))
     d = str(tmp_path / 'd.h5')
     with h5py.File(d, 'w') as f:
-        f.create_group('config').create_dataset(
-            'source_files', data=np.array(paths, dtype=h5py.string_dtype()))
+        c = f.create_group('config')
+        c.create_dataset('source_files', data=np.array(paths, dtype=h5py.string_dtype()))
+        c.attrs['velocity_cm_us'], c.attrs['drift_direction'] = 0.16, np.array([-1, 1])
         for e in range(2):
             save_event_step_deposit(f, f'entry_{e:06d}', dd, 0, e, {'source_index': e})
     for e in range(2):
         v = load_event_steps(d, e)[0]
         assert (v['positions_mm'][:, 1] == e).all()
+        # no drift shift: the nominal frame moves x by -drift_direction * v * t (volume 0: -1)
+        np.testing.assert_allclose(v['apparent_mm'][:, 0], v['positions_mm'][:, 0] + 1.6 * v['t0_us'])
+        np.testing.assert_array_equal(v['apparent_mm'][:, 1:], v['positions_mm'][:, 1:])
         assert np.all(np.diff(v['step_index']) > 0)
         # every group is one track; groups numbered 1.. by first row
         assert v['group'][0] == 1 and set(v['group']) == {1, 2}
