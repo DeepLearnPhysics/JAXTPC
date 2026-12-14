@@ -8,7 +8,7 @@ re-simulating. This is the only code that reads format 3.
 DATA_IN / DATA_OUT are dprod campaign ``data/`` directories; TASK a task token
 (``j000000-000004``). The task's edep-sim jobs, its JAXTPC directories and its
 pysupera label files are written under DATA_OUT in the same layout; the sensor
-files, which do not change, are hard-linked (copied across filesystems).
+files are copied (only their format_version changes).
 ``--n`` keeps only the first N entries (test subsets).
 
 Format 3, what this reads:
@@ -28,7 +28,8 @@ and a re-simulated one are the same; see the format-4 PR for the check):
   ``steps/track_id``, ``steps/p``, ``steps/step_row``; ``format_version`` 4.
 * JAXTPC: step_deposit rows in the new step-file order with explicit groups
   (``save.step_deposit_order``), hits numbered per plane
-  (``save.plane_local_hits``), the corr file; sensor unchanged.
+  (``save.plane_local_hits``), the corr file; sensor copied with
+  ``format_version`` 4.
 * pysupera label: the per-group arrays (``volume_V/*``) permuted to the new
   group numbering; everything else copied. Its ``inputs/`` still names the
   format-3 files it was made from.
@@ -303,13 +304,13 @@ def migrate_task(data_in, task, data_out, readouts=('wire', 'pixel'), n_entries=
         t0 = time.time()
         rl = migrate_jaxtpc(pin, pout, row_of, n_entries)
         t[f'jaxtpc_{ro}'] = time.time() - t0
+        # the sensor's content does not change; only its format_version does
         if n_entries is None:
-            try:
-                os.link(pin['sensor'], pout['sensor'])
-            except OSError:
-                shutil.copyfile(pin['sensor'], pout['sensor'])
+            shutil.copyfile(pin['sensor'], pout['sensor'])
         else:
             copy_subset(pin['sensor'], pout['sensor'], n_entries)
+        with h5py.File(pout['sensor'], 'r+') as f:
+            f['config'].attrs['format_version'] = FORMAT_VERSION
         with h5py.File(pin['step_deposit'], 'r') as f:
             ids = {(int(f[k].attrs['job_id']), int(f[k].attrs['job_event'])): k for k in rl}
         sdir = glob_one(j(data_in, f'supera_{ro}', '*', f'supera_{ro}_{task}'))
