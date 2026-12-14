@@ -97,7 +97,7 @@ def test_capacity_overflow_skips_and_is_recorded(tmp_path):
     p, out = _run(tmp_path)
     assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
     assert '[SKIP      1] total_pad_overflow' in p.stdout
-    for role in ('sensor', 'hits', 'step_deposit'):
+    for role in ('sensor', 'hits', 'step_deposit', 'corr'):
         with h5py.File(os.path.join(out, role, f'sim_{role}_t.h5'), 'r') as f:
             assert sorted(k for k in f if k.startswith('entry_')) == \
                 ['entry_000000', 'entry_000002']

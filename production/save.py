@@ -1,11 +1,18 @@
 """
 Production HDF5 save functions.
 
-Writes the simulation of edep-sim step files to three file types:
+Writes the simulation of edep-sim step files to four file types:
     sensor        sparse thresholded wire/pixel readout (delta-encoded)
-    hits          per plane, the cells of each group and their charge
+    hits          per plane, the cells of each group and their charge; groups
+                  numbered per plane (plane-local), blocks in position order
     step_deposit  per volume, the step rows inside it, their charge, photons
-                  and groups
+                  and groups (volume groups, numbered by position)
+    corr          truth only: per plane, the volume group of each plane-local
+                  hits group (the one place hits and steps are linked)
+
+No file a model reads orders its rows or numbers its groups by anything but
+what it shows itself (step-file order, which is position order; block centres),
+and no id is shared between planes or between hits and step_deposit.
 
 The schema is in docs/production/data-formats.md. All datasets are compressed
 with the codec set by ``set_codec`` (default blosc-zstd; see ``codec_kwargs``).
@@ -392,8 +399,9 @@ def encode_hits(gids, coords, charges, unit):
 
 def save_event_hits(f, event_key, hits_data, source_event_idx, unit, cfg,
                     event_id, attrs):
-    """Hits of one event: per volume and plane the ``encode_hits`` arrays;
-    ``charge`` carries its ``scale_factor`` (``unit``) and ``units``."""
+    """Hits of one event: per volume and plane the ``encode_hits`` arrays
+    (plane-local, see ``plane_local_hits``: no ``group_ids``); ``charge``
+    carries its ``scale_factor`` (``unit``) and ``units``."""
     evt = _write_entry(f, event_key, cfg.n_volumes, source_event_idx, event_id, attrs)
     for v in range(cfg.n_volumes):
         vg = evt.create_group(f'volume_{v}')
@@ -408,11 +416,12 @@ def save_event_hits(f, event_key, hits_data, source_event_idx, unit, cfg,
                     d.attrs['units'] = ('electron' if cfg.volumes[vi].readout_type == 'wire'
                                         else 'electron/us')
             g.attrs['n_entries'] = len(enc['charge'])
+            g.attrs['n_groups'] = len(enc['group_sizes'])
 
 
 def group_runs(group_ids):
     """Run lengths of 1-based group ids that are consecutive along the rows
-    (group k is run k-1); raises if they are not."""
+    (group k is run k-1); raises if they are not. (Format 3 layout.)"""
     g = np.asarray(group_ids)
     if len(g) == 0:
         return np.zeros(0, dtype=np.uint16)
@@ -425,25 +434,152 @@ def group_runs(group_ids):
     return runs.astype(np.uint16)
 
 
-def save_event_step_deposit(f, event_key, deposits, source_event_idx, event_id, attrs):
+def _smallest_uint(a):
+    a = np.asarray(a)
+    m = int(a.max()) if a.size else 0
+    for t in (np.uint8, np.uint16, np.uint32):
+        if m <= np.iinfo(t).max:
+            return a.astype(t)
+    raise ValueError(f'value {m} does not fit uint32')
+
+
+def step_deposit_order(rows, group_ids):
+    """(order, relabel) of one volume's deposits.
+
+    ``rows``: the step-file row of each deposit (the simulator's order);
+    ``group_ids``: the simulator's 1-based group of each deposit. ``order``
+    puts the deposits in step-file order (the rows ascending), which is
+    position order for a position-ordered step file. ``relabel`` maps a
+    simulator group id to its written id: groups are numbered 1..G by their
+    first row in that order (index 0 unused, 0). Both are functions of the
+    step file's order alone, so they carry nothing the step file does not show.
+    """
+    rows = np.asarray(rows, dtype=np.int64)
+    g = np.asarray(group_ids, dtype=np.int64)
+    order = np.argsort(rows, kind='stable')
+    if len(rows) > 1 and not np.all(np.diff(rows[order]) > 0):
+        raise RuntimeError('two deposits on one step-file row')
+    n_ids = int(g.max()) + 1 if len(g) else 1
+    relabel = np.zeros(n_ids, dtype=np.int64)
+    gs = g[order]
+    first = np.unique(gs, return_index=True)
+    seen = first[0][np.argsort(first[1], kind='stable')]
+    relabel[seen] = np.arange(1, len(seen) + 1)
+    if len(seen) != n_ids - 1:
+        raise RuntimeError(f'simulator group ids are not 1..{n_ids - 1}')
+    return order, relabel
+
+
+def event_relabels(deposits):
+    """Per volume ``(order, relabel)`` of ``step_deposit_order``."""
+    out = []
+    for v, vol in enumerate(deposits.volumes):
+        n = int(vol.n_actual)
+        out.append(step_deposit_order(deposits.original_indices[v][:n],
+                                      np.asarray(vol.group_ids[:n])))
+    return out
+
+
+def _spread3(v):
+    v = v.astype(np.uint64) & np.uint64(0x1fffff)
+    for s, m in ((32, 0x1f00000000ffff), (16, 0x1f0000ff0000ff), (8, 0x100f00f00f00f00f),
+                 (4, 0x10c30c30c30c30c3), (2, 0x1249249249249249)):
+        v = (v | (v << np.uint64(s))) & np.uint64(m)
+    return v
+
+
+def block_keys(centers, sizes, charge):
+    """Per block, the sort keys of ``block_order`` (most significant first):
+    the Morton code of its reference cell (``centers``: list of int arrays,
+    e.g. wire, time; offset 2^15, 21 bits per axis), its size, the sum and the
+    largest |value| of its stored charges. All of them are what the hits file
+    shows of the block."""
+    sizes = np.asarray(sizes, dtype=np.int64)
+    n = len(sizes)
+    code = np.zeros(n, dtype=np.uint64)
+    for a, c in enumerate(centers):
+        q = np.clip(np.asarray(c, np.int64) + 32768, 0, 2 ** 21 - 1)
+        code |= _spread3(q) << np.uint64(a)
+    q = np.asarray(charge, dtype=np.int64)
+    if n:
+        start = np.r_[0, np.cumsum(sizes)[:-1]]
+        csum = np.add.reduceat(q, start)
+        cmax = np.maximum.reduceat(np.abs(q), start)
+    else:
+        csum = cmax = np.zeros(0, np.int64)
+    return code, sizes, csum, cmax
+
+
+def block_order(centers, sizes, charge, event_id, volume, plane):
+    """Order of a plane's hits blocks: by ``block_keys`` (reference cell,
+    size, charge sum, largest charge); blocks equal in all of these (they look
+    the same in the hits file) by a random key seeded with (event_id, volume,
+    plane). The order is a function of what the hits show."""
+    code, size, csum, cmax = block_keys(centers, sizes, charge)
+    tie = np.random.default_rng([0x5EED, int(event_id), int(volume), int(plane)]).random(len(code))
+    return np.lexsort((tie, cmax, csum, size, code))
+
+
+def plane_local_hits(enc, relabel, event_id, volume, plane):
+    """``encode_hits`` output (blocks by simulator group id) -> (plane-local
+    arrays, map). Blocks go in ``block_order``; block j is plane-local group j
+    and ``map[j]`` its written volume group (``relabel`` of its simulator id).
+    The arrays carry no ``group_ids``: the id of a block is its position."""
+    sizes = np.asarray(enc['group_sizes'], dtype=np.int64)
+    centers = [enc[k] for k in sorted(enc) if k.startswith('group_center_')]
+    bo = block_order(centers, sizes, enc['charge'], event_id, volume, plane)
+    starts = np.r_[0, np.cumsum(sizes)[:-1]].astype(np.int64)
+    ns = sizes[bo]
+    eidx = (np.repeat(starts[bo] - np.r_[0, np.cumsum(ns)[:-1]], ns)
+            + np.arange(int(ns.sum()), dtype=np.int64))
+    out = {}
+    for k, a in enc.items():
+        if k == 'group_ids':
+            continue
+        out[k] = a[bo] if (k == 'group_sizes' or k.startswith('group_center_')) else a[eidx]
+    gmap = relabel[np.asarray(enc['group_ids'], dtype=np.int64)][bo]
+    return out, gmap
+
+
+def save_event_step_deposit(f, event_key, deposits, source_event_idx, event_id, attrs,
+                            relabels=None):
     """What the simulation adds to the step file, per volume, rows in step-file
-    order of the steps inside that volume:
+    order of the steps inside that volume (``step_deposit_order``):
 
     step_index  step-file row of each deposit, stored as differences (cumsum)
     charge      electrons after recombination, before drift (float32)
     photons     scintillation photons (float32)
-    group_runs  group k (1-based, the ids in hits) is run k-1 of consecutive rows
+    group       the deposit's volume group, 1..n_groups (attr), numbered by its
+                first row; smallest unsigned type
     in_window   bit p set when the charge reaches plane p in the readout window
     """
+    if relabels is None:
+        relabels = event_relabels(deposits)
     evt = _write_entry(f, event_key, len(deposits.volumes), source_event_idx,
                        event_id, attrs)
     for v, vol in enumerate(deposits.volumes):
         n = int(vol.n_actual)
+        order, relabel = relabels[v]
         vg = evt.create_group(f'volume_{v}')
         vg.attrs['n_steps'] = n
-        rows = np.asarray(deposits.original_indices[v][:n], dtype=np.int64)
+        vg.attrs['n_groups'] = len(relabel) - 1
+        rows = np.asarray(deposits.original_indices[v][:n], dtype=np.int64)[order]
         _put(vg, 'step_index', np.diff(rows, prepend=0).astype(np.uint32))
-        _put(vg, 'charge', np.asarray(vol.charge[:n], dtype=np.float32))
-        _put(vg, 'photons', np.asarray(vol.photons[:n], dtype=np.float32))
-        _put(vg, 'group_runs', group_runs(np.asarray(vol.group_ids[:n])))
-        _put(vg, 'in_window', np.asarray(deposits.in_window[v][:n], dtype=np.uint8))
+        _put(vg, 'charge', np.asarray(vol.charge[:n], dtype=np.float32)[order])
+        _put(vg, 'photons', np.asarray(vol.photons[:n], dtype=np.float32)[order])
+        _put(vg, 'group', _smallest_uint(relabel[np.asarray(vol.group_ids[:n],
+                                                           dtype=np.int64)][order]))
+        _put(vg, 'in_window', np.asarray(deposits.in_window[v][:n], dtype=np.uint8)[order])
+
+
+def save_event_corr(f, event_key, maps, source_event_idx, cfg, event_id, attrs):
+    """corr (truth only) of one event: per volume and plane ``group``, the
+    written volume group (1-based, as in step_deposit) of each plane-local hits
+    group. ``maps``: {(volume, plane index): map}."""
+    evt = _write_entry(f, event_key, cfg.n_volumes, source_event_idx, event_id, attrs)
+    for v in range(cfg.n_volumes):
+        vg = evt.create_group(f'volume_{v}')
+        for (vi, pi), m in maps.items():
+            if vi == v:
+                g = vg.create_group(cfg.plane_names[vi][pi])
+                _put(g, 'group', _smallest_uint(m))

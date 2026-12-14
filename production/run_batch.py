@@ -1,11 +1,13 @@
 """
-Batch simulation of edep-sim step files into one sensor/hits/step_deposit file set.
+Batch simulation of edep-sim step files into one sensor/hits/step_deposit/corr file set.
 
 The events of all inputs, in input order, go into
     {outdir}/sensor/{dataset}_sensor_{NAME}.h5         sparse thresholded readout
     {outdir}/hits/{dataset}_hits_{NAME}.h5             per-group charge at sensor cells
     {outdir}/step_deposit/{dataset}_step_deposit_{NAME}.h5
                                                        per-step charge, photons, groups
+    {outdir}/corr/{dataset}_corr_{NAME}.h5             truth only: plane-local hits
+                                                       group -> volume group
 with NAME = --merge-output. Events are entries entry_NNNNNN; what each entry is
 (input file, event ids) is in its attributes, see production/entries.py.
 See docs/production/data-formats.md for the schema and README.md for the
@@ -51,7 +53,8 @@ from tools.errors import CapacityOverflow
 from production.save import (
     input_file_record, write_input_files, set_codec,
     encode_hits, plane_pedestals, save_event_hits, select_hits, save_event_sensor,
-    save_event_step_deposit, write_config3, write_skipped,
+    save_event_step_deposit, save_event_corr, event_relabels, plane_local_hits,
+    write_config3, write_skipped,
 )
 from production.entries import entry_key
 
@@ -237,7 +240,7 @@ def main():
     if not source_files:
         raise SystemExit(f'ERROR: no input files found from: {args.data}')
 
-    roles = ('sensor', 'hits', 'step_deposit')
+    roles = ('sensor', 'hits', 'step_deposit', 'corr')
     paths = {r: os.path.join(args.outdir, r, f'{dataset_name}_{r}_{name}.h5') for r in roles}
     logs_dir = os.path.join(args.outdir, 'logs')
     for d in [os.path.dirname(p) for p in paths.values()] + [logs_dir]:
@@ -364,13 +367,13 @@ def main():
     num_workers = args.workers
     # One lock per output file, taken in a fixed order and one at a time, so
     # workers write different files in parallel without deadlock.
-    locks = (threading.Lock(), threading.Lock(), threading.Lock())
+    locks = (threading.Lock(), threading.Lock(), threading.Lock(), threading.Lock())
 
     def save_one_event(files, item):
-        """Encode and write one event (sensor, hits, step_deposit). Thread-safe."""
+        """Encode and write one event (sensor, hits, step_deposit, corr). Thread-safe."""
         (event_key, response_payload, track_hits_raw, deposits,
          source_idx, ev_id, entry_attrs) = item
-        f_sensor, f_hits, f_depo = files
+        f_sensor, f_hits, f_depo, f_corr = files
         if _PROFILE_SAVE:
             _tid = threading.get_ident() & 0xFFFF
             _t_enter = _t0 = time.time()
@@ -388,6 +391,12 @@ def main():
             hits_data[plane_key] = encode_hits(
                 *select_hits(raw, cfg.volumes[plane_key[0]], cfg.num_time_steps,
                               _sparse.get(plane_key), hits_threshold), unit)
+        # step_deposit order and volume group numbering, then plane-local hits
+        relabels = event_relabels(deposits)
+        corr_maps = {}
+        for (v, p), enc in list(hits_data.items()):
+            hits_data[(v, p)], corr_maps[(v, p)] = plane_local_hits(
+                enc, relabels[v][1], ev_id, v, p)
         if _PROFILE_SAVE:
             _t_enc = time.time() - _t0
 
@@ -397,7 +406,9 @@ def main():
             lambda: save_event_hits(f_hits, event_key, hits_data, source_idx,
                                     unit, cfg, ev_id, entry_attrs),
             lambda: save_event_step_deposit(f_depo, event_key, deposits, source_idx,
-                                            ev_id, entry_attrs),
+                                            ev_id, entry_attrs, relabels),
+            lambda: save_event_corr(f_corr, event_key, corr_maps, source_idx, cfg,
+                                    ev_id, entry_attrs),
         )
         lock_wait, write_time = [], []
         for lock, write in zip(locks, writes):
@@ -626,7 +637,7 @@ def main():
                          'without /dprod/events')
     n_total = sum(s['num_events'] for s in srcs)
     print(f'  Output:        {len(srcs)} input(s), {n_total} events -> '
-          f'{os.path.basename(paths["sensor"])} (+ hits, step_deposit)')
+          f'{os.path.basename(paths["sensor"])} (+ hits, step_deposit, corr)')
 
     provenance = {'production_version': args.production_version,
                   'batch_timestamp': batch_timestamp, 'git_info': git_info}

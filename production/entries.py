@@ -1,6 +1,11 @@
 """
 Entry naming and identity attributes of production files (sensor, hits,
-step_deposit).
+step_deposit, corr).
+
+Format 4 (this version): step_deposit rows in step-file order with an explicit
+``group`` column (volume groups numbered by first row); hits groups numbered per
+plane (block position, no ``group_ids``); the corr file links them. Format 3:
+``group_runs`` and volume-level hits ``group_ids``.
 
 * ``config.attrs['format_version']`` is :data:`FORMAT_VERSION`.
 * One group per event, named ``entry_NNNNNN``: NNNNNN is the entry's position
@@ -21,7 +26,7 @@ step_deposit).
   ``job_event``         dprod inputs only: the event's number within that job
 """
 
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 
 
 def entry_key(index):

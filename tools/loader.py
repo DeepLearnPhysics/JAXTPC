@@ -4,11 +4,21 @@ Step loading and preprocessing for LArTPC simulation.
 Reads edep-sim step files, assigns group IDs for segment correspondence, and
 splits deposits by volume with fixed-size padding for JIT compilation.
 
-A step file (``/edep/db/set/stepTruth true``) has a ``schema`` group with
-``role = 'step'`` and one group per event, ``entry_NNNNNN``, with flat arrays,
-rows track by track: ``positions`` (N, 3) float32 mm, ``t`` (ns), ``de`` (MeV),
-``dx`` (mm), ``theta``, ``phi``, ``p``, ``track_id``.
+edep-sim (``/edep/db/set/stepTruth true``) writes per job a step file
+(``X_step.h5``) and an mctruth file (``X_mctruth.h5``), schema attribute
+``format_version`` 4, one group per event, ``entry_NNNNNN``:
+
+* step: ``positions`` (N, 3) float32 mm, ``t`` (ns), ``de`` (MeV), ``dx`` (mm),
+  ``theta``, ``phi``; rows in position order, no particle identity.
+* mctruth ``steps/`` (Geant4 order: track by track, each track's steps in
+  order): ``track_id``, ``p`` and ``step_row``, the step-file row of each step.
+
+``StepFile.read`` returns the columns in Geant4 order (the grouping walks each
+track's steps in order), or in step-file order with ``order='file'``;
+``StepFile.load``'s ``original_indices`` are step-file rows.
 """
+
+import os
 
 import h5py
 import hdf5plugin  # noqa: F401  (blosc/zstd/lz4 filters of compressed step files)
@@ -18,45 +28,129 @@ import numpy as np
 from tools.config import DepositData, VolumeDeposits
 from tools.errors import CapacityOverflow
 
-STEP_COLUMNS = ('t', 'de', 'dx', 'theta', 'phi', 'p', 'track_id')
+STEP_COLUMNS = ('t', 'de', 'dx', 'theta', 'phi')
+TRUTH_COLUMNS = ('p', 'track_id')
+
+
+def mctruth_path(step_path):
+    """The mctruth file beside an edep-sim step file (``X_step.h5`` -> ``X_mctruth.h5``)."""
+    head, tail = os.path.split(os.fspath(step_path))
+    if not tail.endswith('_step.h5'):
+        raise ValueError(f'{step_path}: not an edep-sim step file name (*_step.h5), '
+                         'so its mctruth file cannot be found')
+    return os.path.join(head, tail[:-len('_step.h5')] + '_mctruth.h5')
+
+
+STEP_FORMAT_VERSION = 4
+STEP_GRID_MM = 0.01          # the cell of the step order (edep-sim's mctruth grid)
+
+
+def spread_bits3(v):
+    """The 21 low bits of v spread to every third bit (uint64)."""
+    v = np.asarray(v, np.uint64) & np.uint64(0x1fffff)
+    for s, m in ((32, 0x1f00000000ffff), (16, 0x1f0000ff0000ff), (8, 0x100f00f00f00f00f),
+                 (4, 0x10c30c30c30c30c3), (2, 0x1249249249249249)):
+        v = (v | (v << np.uint64(s))) & np.uint64(m)
+    return v
+
+
+def step_order(positions, t, de):
+    """The step-file order edep-sim writes, as indices into Geant4-ordered rows:
+    by the Morton code of the 0.01 mm cell of the float32 position (offset 2^20
+    cells, clamped to 21 bits per axis, x in the lowest bit), then x, y, z, t,
+    de, then the Geant4 row (exact ties only)."""
+    pos = np.asarray(positions, np.float32)
+    n = len(pos)
+    code = np.zeros(n, dtype=np.uint64)
+    for k in range(3):
+        c = np.floor(pos[:, k].astype(np.float64) / STEP_GRID_MM) + 1048576.0
+        code |= spread_bits3(np.clip(c, 0.0, 2097151.0).astype(np.uint64)) << np.uint64(k)
+    return np.lexsort((np.arange(n), np.asarray(de, np.float32), np.asarray(t, np.float32),
+                       pos[:, 2], pos[:, 1], pos[:, 0], code))
 
 
 class StepFile:
-    """An open edep-sim step file.
+    """An open edep-sim step file and its mctruth file.
 
     >>> with StepFile(path) as sf:
     ...     deposits = sf.load(0, simulator.config)
     """
 
-    def __init__(self, path):
+    def __init__(self, path, truth_path=None):
         self.file = h5py.File(path, 'r')
         schema = self.file.get('schema')
         if schema is None or schema.attrs.get('role') not in ('step', b'step'):
             self.file.close()
             raise ValueError(f'{path} is not an edep-sim step file')
+        version = schema.attrs.get('format_version')
+        if version is None or int(version) != STEP_FORMAT_VERSION:
+            self.file.close()
+            raise ValueError(
+                f'{path}: edep-sim step file format_version {version}, this reads '
+                f'{STEP_FORMAT_VERSION} (position-ordered steps, track ids in mctruth); '
+                'production/migrate_f3.py rewrites format-3 files')
+        tp = truth_path or mctruth_path(path)
+        try:
+            self.truth = h5py.File(tp, 'r')
+        except OSError as e:
+            self.file.close()
+            raise ValueError(f'{path}: its track ids are in the mctruth file {tp}, '
+                             'which cannot be opened') from e
 
     @property
     def n_events(self):
         return self.file['event/geant4'].shape[0]
 
-    def read(self, index):
-        """Columns of event *index*; ``positions_mm`` (N, 3) float32."""
-        g = self.file[f'entry_{int(index):06d}']
+    def read(self, index, order='geant4'):
+        """Columns of event *index*: ``positions_mm`` (N, 3) float32, ``t``,
+        ``de``, ``dx``, ``theta``, ``phi``, and from mctruth ``p``,
+        ``track_id`` and ``step_row``, the step-file row of each returned row.
+
+        ``order='geant4'`` (default): rows track by track, each track's steps
+        in order (what grouping and the profiler need). ``order='file'``: rows
+        in step-file order (``step_row`` is then the identity).
+        """
+        if order not in ('geant4', 'file'):
+            raise ValueError(f"order={order!r}: 'geant4' or 'file'")
+        key = f'entry_{int(index):06d}'
+        g = self.file[key]
         out = {k: g[k][()] for k in STEP_COLUMNS}
         out['positions_mm'] = g['positions'][()].astype(np.float32)
+        n = len(out['t'])
+        m = self.truth[key]['steps']
+        rows = m['step_row'][()].astype(np.int64)
+        if len(rows) != n or (n and not np.array_equal(np.sort(rows), np.arange(n))):
+            raise ValueError(f'{key}: mctruth steps/step_row is not a permutation '
+                             f'of the {n} step-file rows')
+        truth = {k: m[k][()] for k in TRUTH_COLUMNS}          # Geant4 order
+        if order == 'geant4':
+            out = {k: a[rows] for k, a in out.items()}
+            out.update(truth)
+            out['step_row'] = rows
+            return out
+        for k, a in truth.items():
+            col = np.empty_like(a)
+            col[rows] = a
+            out[k] = col
+        out['step_row'] = np.arange(n, dtype=np.int64)
         return out
 
     def load(self, index, sim_config, group_size=5, gap_threshold_mm=5.0):
-        """DepositData of event *index* (steps outside every volume are dropped)."""
+        """DepositData of event *index* (steps outside every volume are
+        dropped). Deposits are built in Geant4 order; ``original_indices`` are
+        step-file rows."""
         s = self.read(index)
-        return build_deposit_data(
+        dep = build_deposit_data(
             s['positions_mm'], s['de'], s['dx'], sim_config,
             theta=s['theta'], phi=s['phi'], track_ids=s['track_id'],
             t0_us=s['t'] / np.float32(1000.0),      # Geant4 ns -> us
             group_size=group_size, gap_threshold_mm=gap_threshold_mm)
+        return dep._replace(original_indices=tuple(
+            s['step_row'][np.asarray(i, dtype=np.int64)] for i in dep.original_indices))
 
     def close(self):
         self.file.close()
+        self.truth.close()
 
     def __enter__(self):
         return self

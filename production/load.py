@@ -6,6 +6,7 @@ docs/production/data-formats.md):
     sensor        sparse thresholded readout
     hits          per plane, the cells of each group and their charge
     step_deposit  per volume, the step rows inside it, charge, photons, groups
+    corr          (format 4) per plane, the volume group of each hits group
 together with the step files themselves. An entry's step event is entry
 ``source_event_idx`` of step file ``config/source_files[source_index]``.
 """
@@ -22,10 +23,10 @@ from tools.loader import StepFile
 
 
 def output_paths(production_dir, dataset, name):
-    """{role: path} of the sensor, hits and step_deposit files of one run
-    (``run_batch --dataset DATASET --merge-output NAME``)."""
+    """{role: path} of the sensor, hits, step_deposit and corr files of one run
+    (``run_batch --dataset DATASET --merge-output NAME``; no corr before format 4)."""
     return {r: os.path.join(production_dir, r, f'{dataset}_{r}_{name}.h5')
-            for r in ('sensor', 'hits', 'step_deposit')}
+            for r in ('sensor', 'hits', 'step_deposit', 'corr')}
 
 
 # =============================================================================
@@ -145,50 +146,71 @@ def load_event_sensor(sensor_path, event_idx, as_sparse=False):
 # =============================================================================
 
 def load_step(step_path, event_idx):
-    """Columns of one step-file event (positions_mm float32, t, de, dx, theta,
-    phi, p, track_id)."""
+    """Columns of one step-file event in step-file order (positions_mm float32,
+    t, de, dx, theta, phi, p, track_id; see ``StepFile.read``)."""
     with StepFile(step_path) as sf:
-        return sf.read(event_idx)
+        return sf.read(event_idx, order='file')
 
 
 def load_step_deposit(path, event_idx):
     """step_deposit of one entry: (entry attributes, {volume: {step_index,
-    charge, photons, group, in_window}}), rows in step-file order; group is
-    1-based as in hits."""
+    charge, photons, group, in_window}}), rows in step-file order; group is the
+    1-based volume group (format 3: from group_runs, the ids hits use; format 4:
+    the group column, which hits reach through corr)."""
     out = {}
     with h5py.File(path, 'r') as f:
         e = f[entry_key(event_idx)]
         attrs = dict(e.attrs)
         for vk in e:
             g = e[vk]
-            runs = g['group_runs'][()].astype(np.int64)
+            if 'group' in g:
+                group = g['group'][()].astype(np.int32)
+            else:
+                runs = g['group_runs'][()].astype(np.int64)
+                group = np.repeat(np.arange(1, len(runs) + 1, dtype=np.int32), runs)
             out[int(vk.split('_')[1])] = {
                 'step_index': np.cumsum(g['step_index'][()].astype(np.int64)),
                 'charge': g['charge'][()], 'photons': g['photons'][()],
-                'group': np.repeat(np.arange(1, len(runs) + 1, dtype=np.int32), runs),
-                'in_window': g['in_window'][()]}
+                'group': group, 'in_window': g['in_window'][()]}
     return attrs, out
 
 
-def load_hits(hits_path, event_idx):
-    """Hits of one entry: {(volume, plane name): {coordinates..., group, charge}},
-    coordinates ``wire``, ``time`` or ``py``, ``pz``, ``time``; charge in the
-    dataset's ``units`` (``scale_factor`` applied)."""
+def load_hits(hits_path, event_idx, corr_path=None):
+    """Hits of one entry: {(volume, plane name): {coordinates..., group,
+    plane_group, charge}}, coordinates ``wire``, ``time`` or ``py``, ``pz``,
+    ``time``; charge in the dataset's ``units`` (``scale_factor`` applied).
+
+    ``group`` is the 1-based volume group (as in step_deposit). Format 4 hits
+    number their groups per plane (``plane_group``, 0-based block position);
+    their ``group`` needs the corr file (``corr_path``) and is absent without it.
+    """
     out = {}
+    corr = h5py.File(corr_path, 'r') if corr_path else None
     with h5py.File(hits_path, 'r') as f:
         e = f[entry_key(event_idx)]
         for vk in e:
             for plane in e[vk]:
                 g = e[vk][plane]
                 sizes = g['group_sizes'][()].astype(np.int64)
-                d = {'group': np.repeat(g['group_ids'][()], sizes),
-                     'charge': g['charge'][()] * float(g['charge'].attrs['scale_factor'])}
+                d = {'charge': g['charge'][()] * float(g['charge'].attrs['scale_factor'])}
+                if 'group_ids' in g:
+                    d['group'] = np.repeat(g['group_ids'][()], sizes)
+                else:
+                    d['plane_group'] = np.repeat(np.arange(len(sizes), dtype=np.int32), sizes)
+                    if corr is not None:
+                        m = corr[entry_key(event_idx)][vk][plane]['group'][()]
+                        if len(m) != len(sizes):
+                            raise ValueError(f'{vk}/{plane}: {len(m)} corr groups, '
+                                             f'{len(sizes)} hits groups')
+                        d['group'] = np.repeat(m.astype(np.int32), sizes)
                 for k in g:
                     if k.startswith('group_center_'):
                         c = k[len('group_center_'):]
                         d[c] = (np.repeat(g[k][()].astype(np.int32), sizes)
                                 + g[f'offset_{c}'][()])
                 out[(int(vk.split('_')[1]), plane)] = d
+    if corr is not None:
+        corr.close()
     return out
 
 
@@ -227,12 +249,13 @@ def load_event_steps(step_deposit_path, event_idx, step_files=None):
 
 
 def group_tracks(volumes):
-    """Per volume, the track_id of each group (its first step), indexed by the
-    1-based group id (entry 0 unused, -1). ``volumes`` is ``load_event_steps``
-    output."""
+    """Per volume, the track_id of each group (its first row's; a group is one
+    track), indexed by the 1-based group id (entry 0 unused, -1). ``volumes``
+    is ``load_event_steps`` output."""
     out = []
     for vol in volumes:
-        g = vol['group']
-        first = np.r_[True, g[1:] != g[:-1]] if len(g) else np.zeros(0, bool)
-        out.append(np.r_[-1, vol['track_id'][first]].astype(np.int32))
+        g = np.asarray(vol['group'], dtype=np.int64)
+        t = np.full(int(g.max()) + 1 if len(g) else 1, -1, dtype=np.int32)
+        t[g[::-1]] = np.asarray(vol['track_id'])[::-1]     # the first row wins
+        out.append(t)
     return out
