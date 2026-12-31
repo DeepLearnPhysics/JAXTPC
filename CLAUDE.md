@@ -49,7 +49,7 @@ JAXTPC/
 │   └── threshold_analysis.py  # Post-sim sweep → threshold_adc, hits_threshold
 ├── calib/                     # SCE calibration from cosmic muons (stage 1 image fits, stage 2 field + globals, bake; banded_gn, drift_velocity)
 ├── closure/cosmic/            # Closure test of calib on a synthetic truth (run_stage1/2, iterate.py Slurm driver)
-├── tests/                     # Pytest suite (455 tests, CPU-only, synthetic data)
+├── tests/                     # Pytest suite (466 tests, CPU-only, synthetic data)
 │   └── conftest.py            # Fixtures: jax_key, minimal_detector_config, ...
 ├── viewer/                    # Interactive 3D/2D HTML viewer + GIF export
 │   ├── serve_viewer.py        # Local HTTP server with byte-range HDF5 support
@@ -218,7 +218,7 @@ python3 production/run_batch.py --data step.h5 --merge-output run0 \
     --production-config config/production_cubic_wireplane_config.yaml
 ```
 
-The profiler scans data (CPU) and benchmarks the sim (GPU, chunks + maxg_medium only) to set `total_pad`, `maxg`/`maxg_medium`, box dims, `max_keys`, `response_chunk`, `hits_chunk`, `threshold_adc`, `hits_threshold`. `max_keys` is a **charge-aware geometry estimate** (`estimate_max_keys.py`): per deposit, count response-kernel cells clearing the absolute `inter_thresh` for that deposit's intensity (recombination × attenuation), summed — then corrected by a per-readout overlap knob (**pixel `c*=2.5`** threshold, **wire `÷3.79`** factor; calibrated on doraemon, verify with `compare_max_keys`). Track-hits is **box mode by default**. Without a profiled config, mis-sized `total_pad`/`max_keys`/`maxg`/`max_buckets` raise `RuntimeError`; run_batch logs and skips the event. The production config's `detector_config` must be the `--config` file; unknown keys are an error. See `profiler/README.md`.
+The profiler scans data (CPU) and benchmarks the sim (GPU, chunks + maxg_medium only) to set `total_pad`, `maxg`/`maxg_medium`, box dims, `max_keys`, `response_chunk`, `hits_chunk`, `threshold_adc`, `hits_threshold`. `max_keys` is a **charge-aware geometry estimate** (`estimate_max_keys.py`): per deposit, count response-kernel cells clearing the absolute `inter_thresh` for that deposit's intensity (recombination × attenuation), summed — then corrected by a per-readout overlap knob (**pixel `c*=2.5`** threshold, **wire `÷3.79`** factor; calibrated on doraemon, verify with `compare_max_keys`). Track-hits is **box mode by default**. Without a profiled config, mis-sized `total_pad`/`max_keys`/`maxg`/`max_buckets` raise `CapacityOverflow` (`tools/errors.py`); run_batch skips the event and lists it in each output file's `skipped/` group. Any other exception fails the run. The production config's `detector_config` must be the `--config` file; unknown keys are an error. See `profiler/README.md`.
 
 Input is edep-sim step files (`config.attrs['format_version'] == 3` output). The events of all `--data` inputs, in order, go into one file set named by `--merge-output NAME`:
 - `{dataset}_sensor_{NAME}.h5` — sparse thresholded readout (delta-encoded; wire uint16 if digitized, pixel int32)

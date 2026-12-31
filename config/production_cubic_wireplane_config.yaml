@@ -4,7 +4,7 @@ total_pad: 970000
 response_chunk: 5000
 hits_chunk: 121250
 max_keys: 6000000
-maxg: 240000              # box track-hits group capacity; p99.95 over 100k events (233,108), 0.034% overflow -> reprocess
+maxg: 240000              # box track-hits group capacity; p99.95 over 100k events (233,108), 0.034% overflow -> skipped
 maxg_medium: 180000       # tiered mode: p99 of n_groups; 99% of events route here (smaller box, ~24% faster)
 # Wire convention: hits in ENC, sensor signal in ADC (post-digitize). See
 # CLAUDE.md "Units convention".

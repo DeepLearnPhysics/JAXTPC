@@ -35,6 +35,7 @@ from tools.config import (
 
 # Data construction
 from tools.loader import build_deposit_data, load_event
+from tools.errors import CapacityOverflow
 
 # Response kernels (loaded at __init__, used by shared factory)
 from tools.kernels import (
@@ -881,7 +882,8 @@ class DetectorSimulator:
             for (v, p), sig in response_signals.items():
                 na = int(sig[1])
                 if na >= cfg.max_active_buckets:
-                    raise RuntimeError(
+                    raise CapacityOverflow(
+                        'max_buckets_overflow',
                         f"Bucket overflow vol {v} plane {p}: "
                         f"num_active={na:,} >= max_active_buckets={cfg.max_active_buckets:,}. "
                         f"Increase --max-buckets.")
@@ -907,7 +909,8 @@ class DetectorSimulator:
                 for (v, p), raw in track_hits.items():
                     count = int(raw[4])
                     if count >= max_keys:
-                        raise RuntimeError(
+                        raise CapacityOverflow(
+                            'max_keys_overflow',
                             f"track_hits overflow vol {v} plane {p}: "
                             f"count={count:,} >= max_keys={max_keys:,}. "
                             f"Increase --max-keys or run profiler.setup_production.")
@@ -915,15 +918,16 @@ class DetectorSimulator:
             # Check for maxg (group-bucket capacity) overflow in the box path.
             # The box is indexed by group_id (first dim = maxg); a group_id >=
             # maxg would be silently clipped (corrupting the result), so detect
-            # it on the host (group_ids are known at load) and raise — caught by
-            # run_batch, logged as maxg_overflow and skipped (not reprocessed).
+            # it on the host (group_ids are known at load) and raise — run_batch
+            # skips the event and records it in skipped/ (not reprocessed).
             # Always active when box_enabled (no env gating).
             if cfg.track_hits is not None and cfg.track_hits.box_enabled:
                 maxg = cfg.track_hits.maxg
                 for vi, vd in enumerate(deposits.volumes):
                     max_gid = int(vd.group_ids.max())
                     if max_gid >= maxg:
-                        raise RuntimeError(
+                        raise CapacityOverflow(
+                            'maxg_overflow',
                             f"maxg overflow vol {vi}: n_groups={max_gid + 1:,} "
                             f">= maxg={maxg:,}. Increase --maxg or run "
                             f"profiler.setup_production.")

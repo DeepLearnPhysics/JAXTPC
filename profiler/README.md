@@ -4,7 +4,7 @@ Tools for sizing simulation capacities and generating production configs.
 
 The production sim's capacities (`total_pad`, `max_keys`, `maxg`, box dims, chunk
 sizes, thresholds) must be sized for the data — otherwise the sim raises
-`RuntimeError` at runtime (`run_batch` logs and skips that event). The profiler scans the data and benchmarks the sim to set them.
+`CapacityOverflow` at runtime (`run_batch` skips that event and lists it in `skipped/`). The profiler scans the data and benchmarks the sim to set them.
 
 ## Quick start
 
@@ -158,7 +158,7 @@ total_pad: 450000
 response_chunk: 28125
 hits_chunk: 28125
 max_keys: 9000000
-maxg: 110000          # group-bucket capacity (p99.95; rare overflow -> event logged and skipped)
+maxg: 110000          # group-bucket capacity (p99.95; rare overflow -> event skipped)
 maxg_medium: 50000    # tiered routing: medium-tier maxg
 inter_thresh: 1.0     # in-JIT box cell threshold   (ENC wire / e/µs pixel)
 threshold_adc: 2.0    # sparse sensor output cutoff (ADC wire / e/µs pixel)
@@ -187,9 +187,9 @@ See `CLAUDE.md` "Units convention".
 
 ## Overflow protection
 
-- **`total_pad`** — deposits exceed capacity → `RuntimeError` at load.
-- **`maxg`** — n_groups exceeds capacity → `RuntimeError`; `run_batch` logs and skips the event (nothing reprocesses it). Sized at p99.95 so only a rare tail is skipped; re-run those tasks with a larger `maxg` to recover them.
-- **`max_keys`** — box-cell count exceeds capacity → `RuntimeError`; `run_batch` logs and
+- **`total_pad`** — deposits exceed capacity → `CapacityOverflow` at load; `run_batch` skips the event.
+- **`maxg`** — n_groups exceeds capacity → `CapacityOverflow`; `run_batch` skips the event (nothing reprocesses it). Sized at p99.95 so only a rare tail is skipped; re-run those tasks with a larger `maxg` to recover them.
+- **`max_keys`** — box-cell count exceeds capacity → `CapacityOverflow`; `run_batch`
   skips the event. Size with `compare_max_keys` on the tail.
 
 ## Contents

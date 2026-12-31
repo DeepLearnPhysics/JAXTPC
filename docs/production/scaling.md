@@ -25,9 +25,9 @@ Then verify:
 
 - the three output files exist under `/tmp/smoke/{sensor,hits,step_deposit}/`,
 - `logs/summary_smoke.txt` reports `events_processed=5 events_skipped=0`,
-- `logs/overflow_events_smoke.csv` has only its header row.
+- the `skipped` group of each output file is empty.
 
-If events were skipped, the CSV names the overflow type — re-tune the
+If events were skipped, `skipped/reason` names the overflow type — re-tune the
 [capacities](../concepts/capacities.md) before committing to the long run.
 
 ## Save workers and the write ceiling
@@ -45,18 +45,20 @@ load-bound, or save-bound before adding workers.
     the GPU sim; grouping releases the GIL, so the readers genuinely
     parallelize.
 
-## Overflow logging
+## Skipped events
 
 Events larger than the config was tuned for do not crash the run — the driver
-catches the `RuntimeError`, classifies it (`total_pad_overflow`,
-`maxg_overflow`, `max_keys_overflow`, `max_buckets_overflow`, or
-`runtime_error`), logs one row to `{outdir}/logs/overflow_events_{NAME}.csv`,
-and continues. The output files have no entry for a skipped event (its entry
-number is left out). `{outdir}/logs/summary_{NAME}.txt` has the tally.
+catches the `CapacityOverflow` (reason `total_pad_overflow`, `maxg_overflow`,
+`max_keys_overflow` or `max_buckets_overflow`), skips the event and continues;
+any other error fails the run. The output files have no entry for a skipped
+event (its entry number is left out) and list it in their `skipped` group
+([schema](data-formats.md)). `{outdir}/logs/summary_{NAME}.txt` has the tally.
 
 ```bash
-# Count skipped events by type across all outputs
-awk -F, 'NR>1 {print $7}' <outdir>/logs/overflow_events_*.csv | sort | uniq -c
+# Count skipped events by reason across all outputs
+python3 -c 'import sys, h5py, collections; print(collections.Counter(
+    r for p in sys.argv[1:] for r in h5py.File(p)["skipped/reason"].asstr()[:]))' \
+    <outdir>/sensor/*.h5
 ```
 
 If overflows are common, re-profile with a larger probe and re-tune the

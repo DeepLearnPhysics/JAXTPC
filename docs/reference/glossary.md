@@ -89,17 +89,17 @@ uniformity invariant). See [coordinates](../concepts/coordinates.md).
 ## M
 
 **`max_buckets`** — Capacity bounding the number of active sparse buckets in
-bucketed (wire) mode. Overflow → **crash**. Inert for pixel. See
+bucketed (wire) mode. Overflow → **skip** (`run_batch` skips the event). Inert for pixel. See
 [capacities](../concepts/capacities.md#max_buckets-active-buckets-bucketed-mode).
 
 **`max_keys`** — Capacity bounding the number of non-zero box cells the track-hits
-path stores (charge-dependent, the trickiest to size). Overflow → **crash** (the
+path stores (charge-dependent, the trickiest to size). Overflow → **skip** (the
 reported count is correct, so it tells you how high to set it). See
 [capacities](../concepts/capacities.md#max_keys-track-hits-box-cell-budget).
 
 **`maxg` / `maxg_medium`** — Capacity bounding groups per event (the box's first
 dimension); `maxg_medium` is the medium-tier value for tiered routing. Overflow →
-**log & skip** (`run_batch` skips the event; not reprocessed). See
+**skip** (`run_batch` skips the event; not reprocessed). See
 [capacities](../concepts/capacities.md#maxg-maxg_medium-groups-per-event).
 
 **Merge (track-hits path)** — The non-default alternative to box: per-chunk
@@ -155,7 +155,7 @@ construction). See
 ## T
 
 **`total_pad`** — The fixed length every per-volume deposit array is padded to
-(bounds the leading array dimension). Overflow → **crash at load**. See
+(bounds the leading array dimension). Overflow → **skip** (raised at load). See
 [capacities](../concepts/capacities.md#total_pad-deposits-per-volume).
 
 **Track** — A Geant4 particle trajectory; deposits carry a `track_id`, and groups
